@@ -1,7 +1,7 @@
 package com.tnb.tools_deteksi_kebohongan.logic.capture
 
 import android.content.Context
-import android.media.Image
+import android.graphics.Bitmap
 import android.util.Log
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
@@ -13,7 +13,7 @@ import androidx.camera.view.PreviewView
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
-import com.google.mediapipe.framework.image.MediaImageBuilder
+import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
@@ -229,6 +229,7 @@ class CaptureController(
         }
         val analysisUseCase = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
             .also { it.setAnalyzer(cameraExecutor, ::analyzeFrame) }
         try {
@@ -251,13 +252,15 @@ class CaptureController(
             return
         }
         var mediaImage: com.google.mediapipe.framework.image.MPImage? = null
+        var bitmap: Bitmap? = null
         var processingStage = "camera frame access"
         try {
-            val image: Image = proxy.image ?: return
             processingStage = "FaceLandmarker initialization"
             val landmarker = faceLandmarker ?: createLandmarker().also { faceLandmarker = it }
-            processingStage = "MediaPipe image conversion"
-            mediaImage = MediaImageBuilder(image).build()
+            processingStage = "CameraX RGBA frame conversion"
+            val rgbaBitmap = proxy.toBitmap()
+            bitmap = rgbaBitmap
+            mediaImage = BitmapImageBuilder(rgbaBitmap).build()
             processingStage = "frame rotation setup"
             val processingOptions = ImageProcessingOptions.builder()
                 .setRotationDegrees(proxy.imageInfo.rotationDegrees)
@@ -300,6 +303,7 @@ class CaptureController(
             }
         } finally {
             mediaImage?.close()
+            bitmap?.recycle()
             proxy.close()
             frameInFlight.set(false)
         }
