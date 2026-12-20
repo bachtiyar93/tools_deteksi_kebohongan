@@ -19,6 +19,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatImageButton
 import androidx.camera.view.PreviewView
@@ -38,6 +39,8 @@ import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaseline
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaselineCollector
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaselineStore
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.SignalRiskLevel
+import com.tnb.tools_deteksi_kebohongan.logic.audio.MicrophoneSource
+import com.tnb.tools_deteksi_kebohongan.logic.audio.MicrophoneSourceManager
 import com.tnb.tools_deteksi_kebohongan.logic.storage.SignalExport
 import java.io.IOException
 import java.util.Locale
@@ -58,13 +61,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var thresholdBadge: TextView
     private lateinit var thresholdScoreView: TextView
     private lateinit var thresholdBreakdownView: TextView
+    private lateinit var baselineHintView: TextView
     private lateinit var baselineStatusView: TextView
     private lateinit var baselineButton: MaterialButton
+    private lateinit var modeHintView: TextView
     private lateinit var segmentLabel: TextView
     private lateinit var saveButton: MaterialButton
     private lateinit var recordButton: TextView
     private lateinit var clearButton: TextView
     private lateinit var cameraSwitchButton: AppCompatImageButton
+    private lateinit var microphoneButton: AppCompatImageButton
     private lateinit var recordDescription: String
     private lateinit var stopDescription: String
     private lateinit var modeAutomatic: MaterialButton
@@ -79,13 +85,16 @@ class MainActivity : AppCompatActivity() {
     private var resumeAutomaticListening = false
     private var cameraBound = false
     private var cameraFront = false
+    private var microphoneFallbackActive = false
     private var recordingSeconds = 0
     private var compactLayout = false
     private var tinyLayout = false
     private var wideLayout = false
     private var calibrating = false
+    private var calibrationReturnToAuto = false
     private var personalBaseline: PersonalBaseline? = null
     private lateinit var baselineStore: PersonalBaselineStore
+    private lateinit var microphoneSourceManager: MicrophoneSourceManager
     private val baselineCollector = PersonalBaselineCollector()
 
     private val timerHandler = Handler(Looper.getMainLooper())
@@ -97,6 +106,10 @@ class MainActivity : AppCompatActivity() {
             if (calibrating && recordingSeconds >= BASELINE_CALIBRATION_SECONDS) {
                 finishBaselineCalibration()
             } else {
+                if (calibrating) {
+                    val remaining = BASELINE_CALIBRATION_SECONDS - recordingSeconds
+                    baselineButton.text = labels.formatted("baseline_countdown", remaining)
+                }
                 timerHandler.postDelayed(this, 1_000L)
             }
         }
@@ -118,8 +131,19 @@ class MainActivity : AppCompatActivity() {
                 }
             } else if (pendingManualStart) {
                 pendingManualStart = false
-                if (cameraAllowed) beginManualRecording(audioAllowed)
-                else setStatus(labels.text("status_camera_denied"))
+                if (calibrating) {
+                    if (cameraAllowed && audioAllowed) {
+                        bindCamera()
+                        beginManualRecording(audioAllowed = true)
+                    } else {
+                        cancelBaselineCalibration()
+                        setStatus(labels.text(if (!cameraAllowed) "status_camera_denied" else "status_audio_denied"))
+                    }
+                } else if (cameraAllowed) {
+                    beginManualRecording(audioAllowed)
+                } else {
+                    setStatus(labels.text("status_camera_denied"))
+                }
             }
         }
 
@@ -132,6 +156,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         labels = LanguageAssets.load(this)
         baselineStore = PersonalBaselineStore(this)
+        microphoneSourceManager = MicrophoneSourceManager(this)
         personalBaseline = baselineStore.load()
         title = labels.text("app_title")
         compactLayout = resources.configuration.screenHeightDp < 900
@@ -139,7 +164,13 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(buildScreen())
         if (hasPermission(Manifest.permission.CAMERA)) bindCamera()
-        ensureAutomaticListening()
+        if (hasPermission(Manifest.permission.CAMERA) &&
+            hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
+            ensureAutomaticListening()
+        } else {
+            setStatus(labels.text("status_ready"))
+        }
     }
 
     override fun onStart() {
@@ -151,7 +182,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (automaticListening) {
+        if (calibrating) {
+            calibrating = false
+            timerHandler.removeCallbacks(timerTick)
+            baselineCollector.reset()
+            resumeAutomaticListening = calibrationReturnToAuto
+            calibrationReturnToAuto = false
+            if (recording) captureController?.stopManualRecording()
+            manualMode = false
+            baselineStatusView.text = labels.text(
+                if (personalBaseline == null) "baseline_missing" else "baseline_ready"
+            )
+            baselineHintView.text = labels.text("baseline_hint")
+            baselineButton.text = labels.text(
+                if (personalBaseline == null) "baseline_calibrate" else "baseline_recalibrate"
+            )
+        } else if (automaticListening) {
             automaticListening = false
             resumeAutomaticListening = true
             captureController?.stopAutomaticListening()
@@ -190,8 +236,9 @@ class MainActivity : AppCompatActivity() {
             val leftColumn = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
             }
-            addCameraCard(leftColumn, 1f)
+            addHeader(leftColumn)
             addModePicker(leftColumn)
+            addCameraCard(leftColumn, 1f)
             addStatus(leftColumn)
             root.addView(leftColumn, LinearLayout.LayoutParams(0, -1, 1f).apply {
                 marginEnd = dp(6)
@@ -200,8 +247,9 @@ class MainActivity : AppCompatActivity() {
                 marginStart = dp(6)
             })
         } else {
-            addCameraCard(root, if (tinyLayout) 0.75f else if (compactLayout) 0.9f else 1f)
+            addHeader(root)
             addModePicker(root)
+            addCameraCard(root, if (tinyLayout) 0.72f else if (compactLayout) 0.82f else 0.95f)
             addStatus(root)
             addResultsCard(
                 root,
@@ -217,6 +265,23 @@ class MainActivity : AppCompatActivity() {
             )
         }
         return root
+    }
+
+    private fun addHeader(parent: LinearLayout) {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(5))
+        }
+        header.addView(textView(if (tinyLayout) 16f else 18f, Color.WHITE).apply {
+            text = labels.text("app_title")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        header.addView(textView(10f, Color.rgb(174, 177, 170)).apply {
+            text = labels.text("app_subtitle")
+            maxLines = 1
+        })
+        parent.addView(header, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 38 else 46)))
     }
 
     private fun addCameraCard(parent: LinearLayout, weight: Float) {
@@ -244,6 +309,19 @@ class MainActivity : AppCompatActivity() {
         frame.addView(recBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
             setMargins(dp(10), dp(10), 0, 0)
         })
+        microphoneButton = AppCompatImageButton(this).apply {
+            contentDescription = labels.text("microphone_picker_title")
+            setImageResource(com.tnb.tools_deteksi_kebohongan.R.drawable.ic_microphone)
+            imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            background = roundedBackground(Color.rgb(40, 41, 39), dp(22), Color.rgb(83, 84, 81))
+            setOnClickListener { showMicrophonePicker() }
+        }
+        frame.addView(microphoneButton, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(8), dp(8), 0)
+        })
+        updateMicrophoneButton(microphoneSourceManager.selectedSource())
         val guideLabel = textView(11f, Color.rgb(229, 229, 224)).apply {
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(8))
@@ -326,6 +404,14 @@ class MainActivity : AppCompatActivity() {
         parent.addView(group, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 34 else if (compactLayout) 42 else 46)).apply {
             bottomMargin = dp(if (tinyLayout) 3 else 6)
         })
+        modeHintView = textView(10f, Color.rgb(174, 177, 170)).apply {
+            text = labels.text("mode_auto_hint")
+            maxLines = 1
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        parent.addView(modeHintView, LinearLayout.LayoutParams(-1, dp(20)).apply {
+            bottomMargin = dp(3)
+        })
     }
 
     private fun addStatus(parent: LinearLayout) {
@@ -338,58 +424,6 @@ class MainActivity : AppCompatActivity() {
         parent.addView(statusLabel, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 26 else if (compactLayout) 34 else 38)).apply {
             bottomMargin = dp(if (tinyLayout) 2 else 4)
         })
-    }
-
-    private fun addControls(parent: LinearLayout) {
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        val controlSize = if (tinyLayout) 34 else 40
-        clearButton = circleControl("×", labels.text("clear"), controlSize, Color.rgb(29, 30, 29))
-        clearButton.setOnClickListener {
-            captureController?.resetSignals()
-            currentSnapshot = SignalSnapshot()
-            segmentLabel.text = labels.text("no_segments")
-            updateSnapshot(currentSnapshot)
-        }
-        controls.addView(clearButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)).apply {
-            marginEnd = dp(if (tinyLayout) 12 else 18)
-        })
-
-        recordDescription = labels.text("record_start")
-        stopDescription = labels.text("record_stop")
-        recordButton = TextView(this).apply {
-            gravity = Gravity.CENTER
-            text = "●"
-            textSize = 24f
-            setTextColor(Color.WHITE)
-            contentDescription = labels.text("record_auto_hint")
-            background = roundedBackground(Color.rgb(231, 70, 76), dp(40))
-            isClickable = false
-            isFocusable = true
-            setOnClickListener { onRecordClick() }
-        }
-        val recordSize = if (tinyLayout) 48 else 58
-        controls.addView(recordButton, LinearLayout.LayoutParams(dp(recordSize), dp(recordSize)).apply {
-            marginEnd = dp(if (tinyLayout) 12 else 18)
-        })
-        cameraSwitchButton = AppCompatImageButton(this).apply {
-            contentDescription = labels.text("camera_switch")
-            setImageResource(com.tnb.tools_deteksi_kebohongan.R.drawable.ic_cameraswitch)
-            imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            background = roundedBackground(Color.rgb(29, 30, 29), dp(controlSize / 2), Color.rgb(73, 74, 71))
-            setOnClickListener { onSwitchCamera() }
-        }
-        controls.addView(cameraSwitchButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)).apply {
-            marginStart = dp(if (tinyLayout) 12 else 18)
-        })
-        parent.addView(controls, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 48 else if (compactLayout) 58 else 64)).apply {
-            bottomMargin = dp(if (tinyLayout) 4 else 8)
-        })
-        updateRecordControl()
     }
 
     private fun addResultsCard(parent: LinearLayout, layoutParams: LinearLayout.LayoutParams) {
@@ -424,27 +458,46 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(6)
         })
 
-        val baselineRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val baselineCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = roundedBackground(Color.rgb(27, 28, 27), dp(10))
         }
+        baselineCard.addView(textView(11f, Color.WHITE).apply {
+            text = labels.text("baseline_section")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
         baselineStatusView = textView(10f, Color.rgb(210, 211, 206)).apply {
             text = labels.text(if (personalBaseline == null) "baseline_missing" else "baseline_ready")
         }
-        baselineRow.addView(baselineStatusView, LinearLayout.LayoutParams(0, -2, 1f))
+        baselineCard.addView(baselineStatusView, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(3)
+        })
+        baselineHintView = textView(10f, Color.rgb(175, 177, 172)).apply {
+            text = labels.text("baseline_hint")
+            maxLines = 2
+        }
+        baselineCard.addView(baselineHintView, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(3)
+            bottomMargin = dp(5)
+        })
         baselineButton = MaterialButton(this).apply {
             text = labels.text(if (personalBaseline == null) "baseline_calibrate" else "baseline_recalibrate")
             isAllCaps = false
-            textSize = 11f
+            textSize = 12f
             setTextColor(Color.WHITE)
             cornerRadius = dp(8)
             insetTop = 0
             insetBottom = 0
-            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(61, 62, 59))
-            setOnClickListener { startBaselineCalibration() }
+            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(68, 105, 83))
+            setOnClickListener {
+                if (calibrating) cancelBaselineCalibration() else startBaselineCalibration()
+            }
         }
-        baselineRow.addView(baselineButton, LinearLayout.LayoutParams(-2, dp(38)).apply { marginStart = dp(6) })
-        content.addView(baselineRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        baselineCard.addView(baselineButton, LinearLayout.LayoutParams(-1, dp(42)))
+        content.addView(baselineCard, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(8)
+        })
 
         val summaryTitle = textView(11f, Color.rgb(180, 181, 176)).apply {
             text = labels.text("record_summary_title")
@@ -592,6 +645,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun startBaselineCalibration() {
         if (calibrating) return
+        AlertDialog.Builder(this)
+            .setTitle(labels.text("baseline_guide_title"))
+            .setMessage(labels.text("baseline_guide_instructions"))
+            .setNegativeButton(labels.text("microphone_cancel"), null)
+            .setPositiveButton(labels.text("baseline_start")) { _, _ ->
+                beginBaselineCalibration()
+            }
+            .show()
+    }
+
+    private fun beginBaselineCalibration() {
+        calibrationReturnToAuto = !manualMode
         if (automaticListening) {
             automaticListening = false
             captureController?.stopAutomaticListening()
@@ -599,15 +664,25 @@ class MainActivity : AppCompatActivity() {
         manualMode = true
         calibrating = true
         baselineCollector.reset()
+        recordingSeconds = 0
         updateModeTabs(true)
         updateRecordControl()
-        setStatus(labels.text("baseline_prompt"))
-        if (!hasPermission(Manifest.permission.CAMERA)) {
+        baselineStatusView.text = labels.text("baseline_speak_now")
+        baselineHintView.text = labels.text("baseline_keep_speaking")
+        baselineButton.text = labels.formatted(
+            "baseline_countdown",
+            BASELINE_CALIBRATION_SECONDS
+        )
+        setStatus(labels.text("baseline_speak_now"))
+        if (!hasPermission(Manifest.permission.CAMERA) ||
+            !hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
             pendingManualStart = true
             permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
             return
         }
-        beginManualRecording(hasPermission(Manifest.permission.RECORD_AUDIO))
+        bindCamera()
+        beginManualRecording(audioAllowed = true)
     }
 
     private fun finishBaselineCalibration() {
@@ -628,6 +703,49 @@ class MainActivity : AppCompatActivity() {
         if (::baselineButton.isInitialized) {
             baselineButton.text = labels.text("baseline_recalibrate")
         }
+        if (::baselineHintView.isInitialized) {
+            baselineHintView.text = labels.text(
+                if (baseline == null) "baseline_hint" else "baseline_success_hint"
+            )
+        }
+        if (calibrationReturnToAuto && baseline != null) {
+            calibrationReturnToAuto = false
+            manualMode = false
+            updateModeTabs(false)
+            updateRecordControl()
+            ensureAutomaticListening()
+        } else {
+            calibrationReturnToAuto = false
+            manualMode = true
+            updateModeTabs(true)
+            updateRecordControl()
+        }
+    }
+
+    private fun cancelBaselineCalibration() {
+        if (!calibrating) return
+        calibrating = false
+        pendingManualStart = false
+        timerHandler.removeCallbacks(timerTick)
+        if (recording) captureController?.stopManualRecording()
+        baselineCollector.reset()
+        baselineStatusView.text = labels.text(
+            if (personalBaseline == null) "baseline_missing" else "baseline_ready"
+        )
+        baselineHintView.text = labels.text("baseline_hint")
+        baselineButton.text = labels.text(
+            if (personalBaseline == null) "baseline_calibrate" else "baseline_recalibrate"
+        )
+        setStatus(labels.text("baseline_cancelled"))
+        val returnToAuto = calibrationReturnToAuto
+        val resumeAuto = returnToAuto &&
+            hasPermission(Manifest.permission.CAMERA) &&
+            hasPermission(Manifest.permission.RECORD_AUDIO)
+        calibrationReturnToAuto = false
+        manualMode = !returnToAuto
+        updateModeTabs(manualMode)
+        updateRecordControl()
+        if (resumeAuto) ensureAutomaticListening()
     }
 
     private fun onRecordClick() {
@@ -647,7 +765,10 @@ class MainActivity : AppCompatActivity() {
         segmentLabel.text = labels.text("no_segments")
         updateSnapshot(currentSnapshot)
         val audioStarted = captureController?.startManualRecording(audioAllowed) == true
-        if (!audioStarted) setStatus(labels.text("status_audio_denied"))
+        if (!audioStarted) {
+            setStatus(labels.text("status_audio_denied"))
+            if (calibrating) cancelBaselineCalibration()
+        }
     }
 
     private fun ensureAutomaticListening() {
@@ -670,7 +791,13 @@ class MainActivity : AppCompatActivity() {
         automaticListening = captureController?.startAutomaticListening() == true
         updateRecordControl()
         setStatus(
-            labels.text(if (automaticListening) "status_auto_listening" else "status_audio_denied")
+            labels.text(
+                when {
+                    !automaticListening -> "status_audio_denied"
+                    microphoneFallbackActive -> "microphone_source_unavailable"
+                    else -> "status_auto_listening"
+                }
+            )
         )
     }
 
@@ -688,8 +815,8 @@ class MainActivity : AppCompatActivity() {
         updateModeTabs(manual)
         updateRecordControl()
         if (manual) {
-            currentSnapshot = SignalSnapshot.manualSample()
-            segmentLabel.text = labels.text("demo_segment")
+            currentSnapshot = SignalSnapshot()
+            segmentLabel.text = labels.text("no_segments")
             updateSnapshot(currentSnapshot)
             setStatus(labels.text("status_manual"))
         } else {
@@ -708,6 +835,57 @@ class MainActivity : AppCompatActivity() {
         cameraFront = !cameraFront
         captureController?.switchCamera()
         cameraLabel.text = labels.text(if (cameraFront) "camera_front" else "camera_back")
+    }
+
+    private fun showMicrophonePicker() {
+        if (recording) {
+            setStatus(labels.text("microphone_stop_first"))
+            return
+        }
+        val sources = microphoneSourceManager.availableSources()
+        val selected = microphoneSourceManager.selectedSource()
+        var selectedIndex = sources.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
+        val options = sources.map { source ->
+            val typeName = labels.text(source.labelKey)
+            if (source.deviceName.isBlank()) typeName
+            else labels.formatted("microphone_named", typeName, source.deviceName)
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(labels.text("microphone_picker_title"))
+            .setSingleChoiceItems(options, selectedIndex) { _, index ->
+                selectedIndex = index
+            }
+            .setNegativeButton(labels.text("microphone_cancel"), null)
+            .setPositiveButton(labels.text("microphone_use")) { _, _ ->
+                val source = sources[selectedIndex]
+                microphoneSourceManager.select(source)
+                updateMicrophoneButton(source)
+                val restartAutomatic = automaticListening
+                if (restartAutomatic) {
+                    automaticListening = false
+                    captureController?.stopAutomaticListening()
+                }
+                if (restartAutomatic) beginAutomaticListening()
+                else setStatus(labels.formatted("microphone_selected", microphoneSourceName(source)))
+            }
+            .show()
+    }
+
+    private fun microphoneSourceName(source: MicrophoneSource): String {
+        val kindName = labels.text(source.labelKey)
+        return if (source.deviceName.isBlank()) kindName
+        else labels.formatted("microphone_named", kindName, source.deviceName)
+    }
+
+    private fun updateMicrophoneButton(source: MicrophoneSource) {
+        if (!::microphoneButton.isInitialized) return
+        microphoneFallbackActive = source.fallback
+        microphoneButton.contentDescription = labels.formatted(
+            "microphone_selected",
+            microphoneSourceName(source)
+        )
+        if (source.fallback) setStatus(labels.text("microphone_source_unavailable"))
     }
 
     private fun bindCamera() {
@@ -748,6 +926,14 @@ class MainActivity : AppCompatActivity() {
             },
             onAudioUnavailable = {
                 runOnUiThread { setStatus(labels.text("status_audio_denied")) }
+            },
+            onMicrophoneSource = { source ->
+                runOnUiThread {
+                    updateMicrophoneButton(source)
+                    if (source.fallback) {
+                        setStatus(labels.text("microphone_source_unavailable"))
+                    }
+                }
             },
             onRecordingState = { active ->
                 runOnUiThread { updateRecordingState(active) }
@@ -824,6 +1010,9 @@ class MainActivity : AppCompatActivity() {
         )
         modeAutomatic.setTextColor(if (!manual) Color.rgb(24, 24, 24) else Color.WHITE)
         modeManual.setTextColor(if (manual) Color.rgb(24, 24, 24) else Color.WHITE)
+        if (::modeHintView.isInitialized) {
+            modeHintView.text = labels.text(if (manual) "mode_manual_hint" else "mode_auto_hint")
+        }
     }
 
     private fun updateRecordControl() {
