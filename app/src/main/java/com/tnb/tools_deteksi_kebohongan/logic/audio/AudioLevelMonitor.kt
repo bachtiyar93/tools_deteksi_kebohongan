@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
@@ -40,25 +41,53 @@ class AudioLevelMonitor(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         )
         check(minimumBuffer > 0) { "AudioRecord buffer configuration is unavailable." }
-        val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minimumBuffer, SAMPLE_RATE / 2)
-        )
         var selectedSource = sourceManager.selectedSource()
+        if (!sourceManager.activateRoute(selectedSource)) {
+            selectedSource = sourceManager.phoneSource(fallback = true)
+            sourceManager.select(sourceManager.phoneSource())
+        }
+        var audioRecord = try {
+            createAudioRecord(minimumBuffer, selectedSource)
+        } catch (error: RuntimeException) {
+            sourceManager.deactivateRoute()
+            throw error
+        }
         try {
             check(audioRecord.state == AudioRecord.STATE_INITIALIZED) {
                 "AudioRecord could not be initialized."
             }
-            if (selectedSource.device != null && !audioRecord.setPreferredDevice(selectedSource.device)) {
-                selectedSource = sourceManager.availableSources().first().copy(fallback = true)
-                sourceManager.select(sourceManager.availableSources().first())
+            val preferredDeviceAccepted = selectedSource.device?.let(audioRecord::setPreferredDevice) ?: true
+            if (!preferredDeviceAccepted && !selectedSource.isBluetooth) {
+                audioRecord.release()
+                sourceManager.deactivateRoute()
+                selectedSource = sourceManager.phoneSource(fallback = true)
+                sourceManager.select(sourceManager.phoneSource())
+                audioRecord = createAudioRecord(minimumBuffer, selectedSource)
+                check(audioRecord.state == AudioRecord.STATE_INITIALIZED) {
+                    "Default AudioRecord could not be initialized."
+                }
             }
             audioRecord.startRecording()
+            val routedDevice = audioRecord.routedDevice
+            if (selectedSource.device != null &&
+                routedDevice != null &&
+                routedDevice.id != selectedSource.device.id &&
+                (!selectedSource.isBluetooth || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            ) {
+                audioRecord.stop()
+                audioRecord.release()
+                sourceManager.deactivateRoute()
+                selectedSource = sourceManager.phoneSource(fallback = true)
+                sourceManager.select(sourceManager.phoneSource())
+                audioRecord = createAudioRecord(minimumBuffer, selectedSource)
+                check(audioRecord.state == AudioRecord.STATE_INITIALIZED) {
+                    "Default AudioRecord could not be initialized."
+                }
+                audioRecord.startRecording()
+            }
         } catch (error: RuntimeException) {
             audioRecord.release()
+            sourceManager.deactivateRoute()
             throw error
         }
         recorder = audioRecord
@@ -101,6 +130,29 @@ class AudioLevelMonitor(private val context: Context) {
         }
     }
 
+    private fun createAudioRecord(
+        minimumBuffer: Int,
+        source: MicrophoneSource
+    ): AudioRecord {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            throw SecurityException("Microphone permission is not granted.")
+        }
+        val audioSource = if (source.isBluetooth) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
+        return AudioRecord(
+            audioSource,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            maxOf(minimumBuffer, SAMPLE_RATE / 2)
+        )
+    }
+
     @Synchronized
     fun stop(onSegment: ((FloatArray) -> Unit)? = null) {
         running.set(false)
@@ -118,6 +170,7 @@ class AudioLevelMonitor(private val context: Context) {
         worker?.join(1_000)
         worker = null
         current?.release()
+        sourceManager.deactivateRoute()
         val completed = takeSegment()
         val callback = onSegment ?: segmentCallback
         if (completed != null) callback?.invoke(completed)

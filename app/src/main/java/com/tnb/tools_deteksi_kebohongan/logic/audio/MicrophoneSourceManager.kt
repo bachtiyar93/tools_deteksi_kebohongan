@@ -14,11 +14,17 @@ data class MicrophoneSource(
     val labelKey: String,
     val deviceName: String = "",
     val fallback: Boolean = false
-)
+) {
+    val isBluetooth: Boolean
+        get() = labelKey == "microphone_bluetooth"
+}
 
 class MicrophoneSourceManager(context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private var previousAudioMode: Int? = null
+    private var previousCommunicationDevice: AudioDeviceInfo? = null
+    private var routeActive = false
 
     fun availableSources(): List<MicrophoneSource> {
         val sources = mutableListOf(defaultSource())
@@ -65,6 +71,53 @@ class MicrophoneSourceManager(context: Context) {
         }
     }
 
+    fun activateRoute(source: MicrophoneSource): Boolean {
+        deactivateRoute()
+        if (!source.isBluetooth) return true
+
+        return try {
+            previousAudioMode = audioManager.mode
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val outputs = audioManager.availableCommunicationDevices
+                val selectedName = source.deviceName.trim()
+                val device = outputs.firstOrNull {
+                    it.type in bluetoothDeviceTypes() &&
+                        (selectedName.isBlank() ||
+                            it.productName.toString().equals(selectedName, ignoreCase = true))
+                } ?: outputs.firstOrNull { it.type in bluetoothDeviceTypes() }
+
+                if (device == null) {
+                    restoreAudioMode()
+                    false
+                } else {
+                    previousCommunicationDevice = audioManager.communicationDevice
+                    routeActive = audioManager.setCommunicationDevice(device)
+                    if (!routeActive) restoreRoute()
+                    routeActive
+                }
+            } else {
+                audioManager.startBluetoothSco()
+                audioManager.isBluetoothScoOn = true
+                routeActive = true
+                true
+            }
+        } catch (error: SecurityException) {
+            restoreRoute()
+            false
+        } catch (error: IllegalStateException) {
+            restoreRoute()
+            false
+        }
+    }
+
+    fun deactivateRoute() {
+        restoreRoute()
+    }
+
+    fun phoneSource(fallback: Boolean = false): MicrophoneSource =
+        defaultSource().copy(fallback = fallback)
+
     private fun defaultSource() = MicrophoneSource(
         key = DEFAULT_KEY,
         device = null,
@@ -84,6 +137,34 @@ class MicrophoneSourceManager(context: Context) {
             types.add(AudioDeviceInfo.TYPE_BLE_HEADSET)
         }
         return types
+    }
+
+    private fun bluetoothDeviceTypes(): Set<Int> {
+        val types = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            types.add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+        return types
+    }
+
+    private fun restoreRoute() {
+        if (routeActive) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+                previousCommunicationDevice?.let(audioManager::setCommunicationDevice)
+            } else {
+                audioManager.isBluetoothScoOn = false
+                audioManager.stopBluetoothSco()
+            }
+        }
+        routeActive = false
+        previousCommunicationDevice = null
+        restoreAudioMode()
+    }
+
+    private fun restoreAudioMode() {
+        previousAudioMode?.let { audioManager.mode = it }
+        previousAudioMode = null
     }
 
     companion object {

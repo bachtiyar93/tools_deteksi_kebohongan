@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -88,6 +89,7 @@ class MainActivity : AppCompatActivity() {
     private var cameraBound = false
     private var cameraFront = false
     private var microphoneFallbackActive = false
+    private var pendingBluetoothSource: MicrophoneSource? = null
     private var recordingSeconds = 0
     private var compactLayout = false
     private var tinyLayout = false
@@ -146,6 +148,17 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     setStatus(labels.text("status_camera_denied"))
                 }
+            }
+        }
+
+    private val bluetoothPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val source = pendingBluetoothSource
+            pendingBluetoothSource = null
+            if (source != null && granted) {
+                applyMicrophoneSource(source)
+            } else if (source != null) {
+                setStatus(labels.text("microphone_bluetooth_permission_denied"))
             }
         }
 
@@ -884,17 +897,29 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton(labels.text("microphone_cancel"), null)
             .setPositiveButton(labels.text("microphone_use")) { _, _ ->
                 val source = sources[selectedIndex]
-                microphoneSourceManager.select(source)
-                updateMicrophoneButton(source)
-                val restartAutomatic = automaticListening
-                if (restartAutomatic) {
-                    automaticListening = false
-                    captureController?.stopAutomaticListening()
+                if (source.isBluetooth &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                ) {
+                    pendingBluetoothSource = source
+                    bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    applyMicrophoneSource(source)
                 }
-                if (restartAutomatic) beginAutomaticListening()
-                else setStatus(labels.formatted("microphone_selected", microphoneSourceName(source)))
             }
             .show()
+    }
+
+    private fun applyMicrophoneSource(source: MicrophoneSource) {
+        microphoneSourceManager.select(source)
+        updateMicrophoneButton(source)
+        val restartAutomatic = automaticListening
+        if (restartAutomatic) {
+            automaticListening = false
+            captureController?.stopAutomaticListening()
+        }
+        if (restartAutomatic) beginAutomaticListening()
+        else setStatus(labels.formatted("microphone_selected", microphoneSourceName(source)))
     }
 
     private fun microphoneSourceName(source: MicrophoneSource): String {
