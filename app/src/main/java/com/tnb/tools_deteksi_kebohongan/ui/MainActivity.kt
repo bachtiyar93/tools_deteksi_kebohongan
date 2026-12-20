@@ -1,0 +1,936 @@
+package com.tnb.tools_deteksi_kebohongan.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.AppCompatImageButton
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.textview.MaterialTextView
+import com.tnb.tools_deteksi_kebohongan.logic.capture.CameraState
+import com.tnb.tools_deteksi_kebohongan.logic.capture.CaptureController
+import com.tnb.tools_deteksi_kebohongan.logic.model.GazeDirection
+import com.tnb.tools_deteksi_kebohongan.logic.model.SignalSnapshot
+import com.tnb.tools_deteksi_kebohongan.logic.analysis.DeceptionThresholdAnalyzer
+import com.tnb.tools_deteksi_kebohongan.logic.analysis.SignalRiskLevel
+import com.tnb.tools_deteksi_kebohongan.logic.storage.SignalExport
+import java.io.IOException
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var labels: LanguageAssets
+    private lateinit var previewView: PreviewView
+    private lateinit var recBadge: TextView
+    private lateinit var cameraLabel: TextView
+    private lateinit var statusLabel: TextView
+    private lateinit var blinkValue: TextView
+    private lateinit var gazeValue: TextView
+    private lateinit var blendshapeValue: TextView
+    private lateinit var audioValue: TextView
+    private lateinit var responseLatencyValue: TextView
+    private lateinit var recordDurationValue: TextView
+    private lateinit var transcriptView: TextView
+    private lateinit var thresholdBadge: TextView
+    private lateinit var thresholdScoreView: TextView
+    private lateinit var thresholdBreakdownView: TextView
+    private lateinit var segmentLabel: TextView
+    private lateinit var saveButton: MaterialButton
+    private lateinit var recordButton: TextView
+    private lateinit var clearButton: TextView
+    private lateinit var cameraSwitchButton: AppCompatImageButton
+    private lateinit var recordDescription: String
+    private lateinit var stopDescription: String
+    private lateinit var modeAutomatic: MaterialButton
+    private lateinit var modeManual: MaterialButton
+    private var captureController: CaptureController? = null
+    private var currentSnapshot = SignalSnapshot()
+    private var manualMode = false
+    private var recording = false
+    private var automaticListening = false
+    private var pendingAutomaticStart = false
+    private var pendingManualStart = false
+    private var resumeAutomaticListening = false
+    private var cameraBound = false
+    private var cameraFront = false
+    private var recordingSeconds = 0
+    private var compactLayout = false
+    private var tinyLayout = false
+    private var wideLayout = false
+
+    private val timerHandler = Handler(Looper.getMainLooper())
+    private val timerTick = object : Runnable {
+        override fun run() {
+            if (!recording) return
+            recordingSeconds += 1
+            updateRecordBadge()
+            timerHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val cameraAllowed = results[Manifest.permission.CAMERA] == true ||
+                hasPermission(Manifest.permission.CAMERA)
+            val audioAllowed = results[Manifest.permission.RECORD_AUDIO] == true ||
+                hasPermission(Manifest.permission.RECORD_AUDIO)
+            if (cameraAllowed) bindCamera()
+            if (pendingAutomaticStart) {
+                pendingAutomaticStart = false
+                when {
+                    !cameraAllowed -> setStatus(labels.text("status_camera_denied"))
+                    !audioAllowed -> setStatus(labels.text("status_audio_denied"))
+                    else -> beginAutomaticListening()
+                }
+            } else if (pendingManualStart) {
+                pendingManualStart = false
+                if (cameraAllowed) beginManualRecording(audioAllowed)
+                else setStatus(labels.text("status_camera_denied"))
+            }
+        }
+
+    private val saveDocument =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) saveSnapshot(uri)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        labels = LanguageAssets.load(this)
+        title = labels.text("app_title")
+        compactLayout = resources.configuration.screenHeightDp < 900
+        tinyLayout = resources.configuration.screenHeightDp < 650
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        setContentView(buildScreen())
+        if (hasPermission(Manifest.permission.CAMERA)) bindCamera()
+        ensureAutomaticListening()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (resumeAutomaticListening && !manualMode) {
+            resumeAutomaticListening = false
+            ensureAutomaticListening()
+        }
+    }
+
+    override fun onStop() {
+        if (automaticListening) {
+            automaticListening = false
+            resumeAutomaticListening = true
+            captureController?.stopAutomaticListening()
+        } else if (manualMode && recording) {
+            captureController?.stopManualRecording()
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        timerHandler.removeCallbacks(timerTick)
+        captureController?.close()
+        captureController = null
+        super.onDestroy()
+    }
+
+    private fun buildScreen(): View {
+        wideLayout = resources.configuration.screenWidthDp > resources.configuration.screenHeightDp
+        val root = LinearLayout(this).apply {
+            orientation = if (wideLayout) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(23, 24, 23))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val safeInsets = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                dp(8) + safeInsets.left,
+                dp(6) + safeInsets.top,
+                dp(8) + safeInsets.right,
+                dp(6) + safeInsets.bottom
+            )
+            insets
+        }
+        if (wideLayout) {
+            val leftColumn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            addCameraCard(leftColumn, 1f)
+            addModePicker(leftColumn)
+            addStatus(leftColumn)
+            root.addView(leftColumn, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                marginEnd = dp(6)
+            })
+            addResultsCard(root, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                marginStart = dp(6)
+            })
+        } else {
+            addCameraCard(root, if (tinyLayout) 0.75f else if (compactLayout) 0.9f else 1f)
+            addModePicker(root)
+            addStatus(root)
+            addResultsCard(
+                root,
+                LinearLayout.LayoutParams(
+                    -1,
+                    0,
+                    when {
+                        tinyLayout -> 1.65f
+                        compactLayout -> 1.25f
+                        else -> 1.4f
+                    }
+                )
+            )
+        }
+        return root
+    }
+
+    private fun addCameraCard(parent: LinearLayout, weight: Float) {
+        val card = MaterialCardView(this).apply {
+            radius = dp(14).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            strokeColor = Color.rgb(73, 74, 71)
+            setCardBackgroundColor(Color.rgb(35, 36, 34))
+        }
+        val frame = FrameLayout(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            setBackgroundColor(Color.rgb(35, 36, 34))
+        }
+        frame.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+        frame.addView(FaceGuideView(this), FrameLayout.LayoutParams(-1, -1))
+        recBadge = textView(10f, Color.rgb(24, 24, 24)).apply {
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundedBackground(Color.rgb(255, 223, 225), dp(6))
+            text = labels.formatted("record_timer", formatDuration(0))
+            visibility = View.GONE
+        }
+        frame.addView(recBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            setMargins(dp(10), dp(10), 0, 0)
+        })
+        val guideLabel = textView(11f, Color.rgb(229, 229, 224)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(8))
+            text = labels.text("camera_back")
+        }
+        cameraLabel = guideLabel
+        frame.addView(guideLabel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        val controlSize = if (tinyLayout) 34 else 40
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        clearButton = circleControl("×", labels.text("clear"), controlSize, Color.rgb(29, 30, 29)).apply {
+            setOnClickListener {
+                captureController?.resetSignals()
+                currentSnapshot = SignalSnapshot()
+                segmentLabel.text = labels.text("no_segments")
+                updateSnapshot(currentSnapshot)
+            }
+        }
+        controls.addView(clearButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)).apply {
+            marginEnd = dp(12)
+        })
+
+        recordDescription = labels.text("record_start")
+        stopDescription = labels.text("record_stop")
+        recordButton = TextView(this).apply {
+            gravity = Gravity.CENTER
+            text = "●"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            contentDescription = labels.text("record_auto_hint")
+            background = roundedBackground(Color.rgb(231, 70, 76), dp(40))
+            isClickable = false
+            isFocusable = true
+            setOnClickListener { onRecordClick() }
+        }
+        val recordSize = if (tinyLayout) 48 else 58
+        controls.addView(recordButton, LinearLayout.LayoutParams(dp(recordSize), dp(recordSize)).apply {
+            marginEnd = dp(12)
+        })
+
+        cameraSwitchButton = AppCompatImageButton(this).apply {
+            contentDescription = labels.text("camera_switch")
+            setImageResource(com.tnb.tools_deteksi_kebohongan.R.drawable.ic_cameraswitch)
+            imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            background = roundedBackground(Color.rgb(29, 30, 29), dp(controlSize / 2), Color.rgb(73, 74, 71))
+            setOnClickListener { onSwitchCamera() }
+        }
+        controls.addView(cameraSwitchButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)))
+        frame.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = dp(42)
+        })
+        updateRecordControl()
+
+        card.addView(frame)
+        parent.addView(card, LinearLayout.LayoutParams(-1, 0, weight).apply {
+            bottomMargin = dp(8)
+        })
+    }
+
+    private fun addModePicker(parent: LinearLayout) {
+        val group = com.google.android.material.button.MaterialButtonToggleGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+            setBackgroundColor(Color.rgb(35, 36, 34))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        modeAutomatic = modeButton(labels.text("mode_auto"))
+        modeManual = modeButton(labels.text("mode_manual"))
+        group.addView(modeAutomatic, LinearLayout.LayoutParams(0, -1, 1f))
+        group.addView(modeManual, LinearLayout.LayoutParams(0, -1, 1f))
+        group.check(modeAutomatic.id)
+        updateModeTabs(false)
+        modeAutomatic.setOnClickListener { selectMode(false) }
+        modeManual.setOnClickListener { selectMode(true) }
+        parent.addView(group, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 34 else if (compactLayout) 42 else 46)).apply {
+            bottomMargin = dp(if (tinyLayout) 3 else 6)
+        })
+    }
+
+    private fun addStatus(parent: LinearLayout) {
+        statusLabel = textView(if (compactLayout) 10f else 11f, Color.rgb(210, 211, 206)).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            text = labels.text("status_ready")
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        parent.addView(statusLabel, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 26 else if (compactLayout) 34 else 38)).apply {
+            bottomMargin = dp(if (tinyLayout) 2 else 4)
+        })
+    }
+
+    private fun addControls(parent: LinearLayout) {
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val controlSize = if (tinyLayout) 34 else 40
+        clearButton = circleControl("×", labels.text("clear"), controlSize, Color.rgb(29, 30, 29))
+        clearButton.setOnClickListener {
+            captureController?.resetSignals()
+            currentSnapshot = SignalSnapshot()
+            segmentLabel.text = labels.text("no_segments")
+            updateSnapshot(currentSnapshot)
+        }
+        controls.addView(clearButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)).apply {
+            marginEnd = dp(if (tinyLayout) 12 else 18)
+        })
+
+        recordDescription = labels.text("record_start")
+        stopDescription = labels.text("record_stop")
+        recordButton = TextView(this).apply {
+            gravity = Gravity.CENTER
+            text = "●"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            contentDescription = labels.text("record_auto_hint")
+            background = roundedBackground(Color.rgb(231, 70, 76), dp(40))
+            isClickable = false
+            isFocusable = true
+            setOnClickListener { onRecordClick() }
+        }
+        val recordSize = if (tinyLayout) 48 else 58
+        controls.addView(recordButton, LinearLayout.LayoutParams(dp(recordSize), dp(recordSize)).apply {
+            marginEnd = dp(if (tinyLayout) 12 else 18)
+        })
+        cameraSwitchButton = AppCompatImageButton(this).apply {
+            contentDescription = labels.text("camera_switch")
+            setImageResource(com.tnb.tools_deteksi_kebohongan.R.drawable.ic_cameraswitch)
+            imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            background = roundedBackground(Color.rgb(29, 30, 29), dp(controlSize / 2), Color.rgb(73, 74, 71))
+            setOnClickListener { onSwitchCamera() }
+        }
+        controls.addView(cameraSwitchButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)).apply {
+            marginStart = dp(if (tinyLayout) 12 else 18)
+        })
+        parent.addView(controls, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 48 else if (compactLayout) 58 else 64)).apply {
+            bottomMargin = dp(if (tinyLayout) 4 else 8)
+        })
+        updateRecordControl()
+    }
+
+    private fun addResultsCard(parent: LinearLayout, layoutParams: LinearLayout.LayoutParams) {
+        val card = MaterialCardView(this).apply {
+            radius = dp(14).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            strokeColor = Color.rgb(73, 74, 71)
+            setCardBackgroundColor(Color.rgb(35, 36, 34))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inset = when {
+                tinyLayout -> 6
+                compactLayout -> 8
+                else -> 12
+            }
+            setPadding(dp(inset), dp(inset), dp(inset), dp(inset))
+        }
+        val title = textView(if (tinyLayout) 12f else 14f, Color.WHITE).apply {
+            text = labels.text("result_title")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        content.addView(title, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(if (tinyLayout) 2 else 4)
+        })
+        val description = textView(10f, Color.rgb(215, 216, 211)).apply {
+            text = labels.text("result_description")
+            maxLines = 2
+        }
+        content.addView(description, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(6)
+        })
+
+        val summaryTitle = textView(11f, Color.rgb(180, 181, 176)).apply {
+            text = labels.text("record_summary_title")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        content.addView(summaryTitle)
+
+        val summaryRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val durationCard = metricCard(labels.text("record_duration"), "00:00", 16f).also {
+            recordDurationValue = it.second
+        }
+        val blinkCard = metricCard(labels.text("blink_rate"), "0", 16f).also { blinkValue = it.second }
+        val gazeCard = metricCard(labels.text("gaze_label"), labels.text("gaze_center"), 14f).also {
+            gazeValue = it.second
+        }
+        summaryRow.addView(durationCard.first, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(4) })
+        summaryRow.addView(blinkCard.first, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(4); marginStart = dp(4) })
+        summaryRow.addView(gazeCard.first, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginStart = dp(4) })
+        content.addView(summaryRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        val latencyCard = metricCard(labels.text("response_latency_label"), labels.text("latency_unknown"), 15f).also {
+            responseLatencyValue = it.second
+        }
+        val audioCard = metricCard(labels.text("voice_metrics_label"), labels.formatted("voice_metrics_value", "-", "-", "-"), 11f).also {
+            audioValue = it.second
+        }
+        val detailRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        detailRow.addView(latencyCard.first, LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginEnd = dp(4) })
+        detailRow.addView(audioCard.first, LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginStart = dp(4) })
+        content.addView(detailRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        val transcriptTitle = textView(11f, Color.rgb(180, 181, 176)).apply {
+            text = labels.text("speech_transcript")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        content.addView(transcriptTitle)
+        transcriptView = textView(11f, Color.WHITE).apply {
+            text = labels.text("speech_transcript_empty")
+            setLineSpacing(dp(2).toFloat(), 1f)
+            minHeight = dp(54)
+            setPadding(dp(9), dp(8), dp(9), dp(8))
+            background = roundedBackground(Color.rgb(27, 28, 27), dp(8))
+        }
+        content.addView(transcriptView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        val thresholdCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(9), dp(8), dp(9), dp(8))
+            background = roundedBackground(Color.rgb(27, 28, 27), dp(9))
+        }
+        val thresholdHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val thresholdTitleView = textView(11f, Color.rgb(215, 216, 211)).apply {
+            text = labels.text("threshold_title")
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        thresholdHeader.addView(thresholdTitleView, LinearLayout.LayoutParams(0, -2, 1f))
+        thresholdBadge = textView(11f, Color.rgb(24, 24, 24)).apply {
+            text = labels.text("threshold_low")
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = roundedBackground(Color.rgb(126, 198, 149), dp(10))
+        }
+        thresholdHeader.addView(thresholdBadge)
+        thresholdCard.addView(thresholdHeader)
+        thresholdScoreView = textView(20f, Color.WHITE).apply {
+            text = labels.formatted("threshold_score", 0)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        thresholdCard.addView(thresholdScoreView)
+        thresholdBreakdownView = textView(9f, Color.rgb(185, 186, 181)).apply {
+            text = labels.text("threshold_description")
+            maxLines = 3
+            setLineSpacing(dp(1).toFloat(), 1f)
+        }
+        thresholdCard.addView(thresholdBreakdownView)
+        content.addView(thresholdCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
+        segmentLabel = textView(10f, Color.WHITE).apply {
+            text = labels.text("no_segments")
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), 0, dp(9), 0)
+            background = roundedBackground(Color.rgb(26, 27, 26), dp(8))
+        }
+        content.addView(segmentLabel, LinearLayout.LayoutParams(-1, dp(31)).apply { bottomMargin = dp(6) })
+
+        val warning = textView(10f, Color.rgb(255, 190, 86)).apply {
+            text = labels.text("signal_caveat")
+            maxLines = 2
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = roundedBackground(Color.rgb(67, 43, 7), dp(8))
+        }
+        content.addView(warning, LinearLayout.LayoutParams(-1, dp(34)).apply { bottomMargin = dp(6) })
+
+        saveButton = MaterialButton(this).apply {
+            text = labels.text("save_recording")
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(39, 40, 38))
+            strokeWidth = dp(1)
+            strokeColor = android.content.res.ColorStateList.valueOf(Color.rgb(83, 84, 81))
+            cornerRadius = dp(9)
+            setOnClickListener { saveDocument.launch(labels.text("save_filename")) }
+        }
+        content.addView(saveButton, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 32 else if (compactLayout) 38 else 42)))
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(content, FrameLayout.LayoutParams(-1, -2))
+        }
+        card.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        parent.addView(card, layoutParams)
+    }
+
+    private fun metricCard(
+        label: String,
+        value: String,
+        valueSizeSp: Float = if (compactLayout) 18f else 20f
+    ): Pair<MaterialCardView, TextView> {
+        val card = MaterialCardView(this).apply {
+            radius = dp(9).toFloat()
+            cardElevation = 0f
+            setCardBackgroundColor(Color.rgb(27, 28, 27))
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(4), dp(6), dp(4))
+        }
+        column.addView(textView(10f, Color.rgb(215, 216, 211)).apply {
+            text = label
+            maxLines = 1
+        })
+        val valueView = textView(valueSizeSp, Color.WHITE).apply {
+            text = value
+            maxLines = 1
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        column.addView(valueView)
+        card.addView(column)
+        return card to valueView
+    }
+
+    private fun onRecordClick() {
+        if (!manualMode) return
+        if (recording) {
+            captureController?.stopManualRecording()
+        } else if (hasPermission(Manifest.permission.CAMERA)) {
+            beginManualRecording(hasPermission(Manifest.permission.RECORD_AUDIO))
+        } else if (!pendingManualStart) {
+            pendingManualStart = true
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    private fun beginManualRecording(audioAllowed: Boolean) {
+        currentSnapshot = SignalSnapshot()
+        segmentLabel.text = labels.text("no_segments")
+        updateSnapshot(currentSnapshot)
+        val audioStarted = captureController?.startManualRecording(audioAllowed) == true
+        if (!audioStarted) setStatus(labels.text("status_audio_denied"))
+    }
+
+    private fun ensureAutomaticListening() {
+        if (manualMode || automaticListening) return
+        if (!hasPermission(Manifest.permission.CAMERA) ||
+            !hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
+            if (!pendingAutomaticStart) {
+                pendingAutomaticStart = true
+                permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+            }
+            return
+        }
+        beginAutomaticListening()
+    }
+
+    private fun beginAutomaticListening() {
+        if (manualMode) return
+        bindCamera()
+        automaticListening = captureController?.startAutomaticListening() == true
+        updateRecordControl()
+        setStatus(
+            labels.text(if (automaticListening) "status_auto_listening" else "status_audio_denied")
+        )
+    }
+
+    private fun selectMode(manual: Boolean) {
+        if (manualMode == manual) {
+            if (!manual) ensureAutomaticListening()
+            return
+        }
+        if (manualMode && recording) captureController?.stopManualRecording()
+        if (automaticListening) {
+            automaticListening = false
+            captureController?.stopAutomaticListening()
+        }
+        manualMode = manual
+        updateModeTabs(manual)
+        updateRecordControl()
+        if (manual) {
+            currentSnapshot = SignalSnapshot.manualSample()
+            segmentLabel.text = labels.text("demo_segment")
+            updateSnapshot(currentSnapshot)
+            setStatus(labels.text("status_manual"))
+        } else {
+            currentSnapshot = SignalSnapshot()
+            segmentLabel.text = labels.text("no_segments")
+            updateSnapshot(currentSnapshot)
+            ensureAutomaticListening()
+        }
+    }
+
+    private fun onSwitchCamera() {
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            setStatus(labels.text("status_camera_denied"))
+            return
+        }
+        cameraFront = !cameraFront
+        captureController?.switchCamera()
+        cameraLabel.text = labels.text(if (cameraFront) "camera_front" else "camera_back")
+    }
+
+    private fun bindCamera() {
+        val controller = captureController ?: CaptureController(
+            applicationContext,
+            this,
+            onSignal = { snapshot ->
+                runOnUiThread {
+                    if (!manualMode || recording) {
+                        currentSnapshot = snapshot
+                        updateSnapshot(snapshot)
+                        updateSegmentLabel(snapshot)
+                    }
+                }
+            },
+            onCameraState = { state ->
+                runOnUiThread {
+                    when (state) {
+                        CameraState.READY -> if (!recording && !manualMode) {
+                            setStatus(labels.text(if (automaticListening) "status_auto_listening" else "status_camera_ready"))
+                        }
+                        CameraState.ERROR -> {
+                            cameraBound = false
+                            setStatus(labels.text("status_camera_error"))
+                        }
+                        CameraState.MODEL_ERROR -> setStatus(labels.text("status_model_error"))
+                    }
+                }
+            },
+            onAudioUnavailable = {
+                runOnUiThread { setStatus(labels.text("status_audio_denied")) }
+            },
+            onRecordingState = { active ->
+                runOnUiThread { updateRecordingState(active) }
+            },
+            onTranscriptStatus = { status ->
+                runOnUiThread {
+                    transcriptView.text = when (status) {
+                        "processing" -> labels.text("speech_processing")
+                        "empty" -> labels.text("speech_not_detected")
+                        else -> transcriptView.text
+                    }
+                }
+            },
+            onTranscript = { text ->
+                runOnUiThread {
+                    currentSnapshot = currentSnapshot.copy(speechText = text)
+                    transcriptView.text = text
+                    updateSnapshot(currentSnapshot)
+                    if (text.isNotBlank()) segmentLabel.text = text
+                }
+            }
+        ).also { captureController = it }
+        if (!cameraBound) {
+            controller.bind(previewView, cameraFront)
+            cameraBound = true
+        }
+    }
+
+    private fun updateRecordingState(active: Boolean) {
+        recording = active
+        if (active) {
+            recordingSeconds = 0
+            recBadge.visibility = View.VISIBLE
+            updateRecordBadge()
+            timerHandler.removeCallbacks(timerTick)
+            timerHandler.postDelayed(timerTick, 1_000L)
+            segmentLabel.text = labels.text(
+                if (manualMode) "segment_manual_recording" else "segment_auto_recording"
+            )
+            setStatus(
+                labels.text(if (manualMode) "status_manual_recording" else "status_auto_recording")
+            )
+        } else {
+            timerHandler.removeCallbacks(timerTick)
+            recBadge.visibility = View.GONE
+            if (manualMode) {
+                segmentLabel.text = labels.text("segment_manual_complete")
+                setStatus(labels.text("status_manual"))
+            } else if (automaticListening) {
+                segmentLabel.text = labels.text("segment_auto_complete")
+                setStatus(labels.text("status_auto_listening"))
+            }
+        }
+        updateRecordControl()
+    }
+
+    private fun updateModeTabs(manual: Boolean) {
+        if (!::modeAutomatic.isInitialized || !::modeManual.isInitialized) return
+        modeAutomatic.isChecked = !manual
+        modeManual.isChecked = manual
+        modeAutomatic.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (!manual) Color.WHITE else Color.rgb(28, 29, 28)
+        )
+        modeManual.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (manual) Color.WHITE else Color.rgb(28, 29, 28)
+        )
+        modeAutomatic.setTextColor(if (!manual) Color.rgb(24, 24, 24) else Color.WHITE)
+        modeManual.setTextColor(if (manual) Color.rgb(24, 24, 24) else Color.WHITE)
+    }
+
+    private fun updateRecordControl() {
+        if (!::recordButton.isInitialized) return
+        recordButton.visibility = if (manualMode) View.VISIBLE else View.GONE
+        if (::cameraSwitchButton.isInitialized) {
+            cameraSwitchButton.visibility = View.VISIBLE
+        }
+        recordButton.text = if (recording) "■" else "●"
+        recordButton.isClickable = manualMode
+        recordButton.contentDescription = when {
+            !manualMode -> labels.text("record_auto_hint")
+            recording -> stopDescription
+            else -> recordDescription
+        }
+    }
+
+    private fun updateSnapshot(snapshot: SignalSnapshot) {
+        blinkValue.text = String.format(Locale.getDefault(), "%d", snapshot.blinkRatePerMinute)
+        val latency = snapshot.responseLatencyMillis?.let { formatDecimal(it / 1_000.0) }
+        responseLatencyValue.text = latency?.let { labels.formatted("response_latency_value", it) }
+            ?: labels.text("latency_unknown")
+        audioValue.text = labels.formatted(
+            "voice_metrics_value",
+            snapshot.pitchHz?.let { formatDecimal(it.toDouble(), 0) } ?: labels.text("latency_unknown"),
+            formatDecimal(snapshot.zeroCrossingRate.toDouble(), 2),
+            formatDecimal(snapshot.audioRms.toDouble(), 2)
+        )
+        gazeValue.text = labels.text(
+            when (snapshot.gazeDirection) {
+                GazeDirection.CENTER -> "gaze_center"
+                GazeDirection.LEFT -> "gaze_left"
+                GazeDirection.RIGHT -> "gaze_right"
+                GazeDirection.UP -> "gaze_up"
+                GazeDirection.DOWN -> "gaze_down"
+            }
+        )
+        if (::recordDurationValue.isInitialized) {
+            recordDurationValue.text = formatDuration((snapshot.recordingDurationMillis / 1_000L).toInt())
+        }
+        if (::transcriptView.isInitialized) {
+            transcriptView.text = if (snapshot.speechText.isBlank()) {
+                labels.text("speech_transcript_empty")
+            } else {
+                snapshot.speechText
+            }
+        }
+        val assessment = DeceptionThresholdAnalyzer.assess(snapshot)
+        if (::thresholdBadge.isInitialized) {
+            thresholdBadge.text = labels.text(when (assessment.level) {
+                SignalRiskLevel.LOW -> "threshold_low"
+                SignalRiskLevel.MEDIUM -> "threshold_medium"
+                SignalRiskLevel.ELEVATED -> "threshold_elevated"
+            })
+            thresholdBadge.background = roundedBackground(when (assessment.level) {
+                SignalRiskLevel.LOW -> Color.rgb(126, 198, 149)
+                SignalRiskLevel.MEDIUM -> Color.rgb(236, 190, 92)
+                SignalRiskLevel.ELEVATED -> Color.rgb(220, 100, 100)
+            }, dp(10))
+        }
+        if (::thresholdScoreView.isInitialized) {
+            thresholdScoreView.text = labels.formatted("threshold_score", assessment.score)
+        }
+        if (::thresholdBreakdownView.isInitialized) {
+            thresholdBreakdownView.text = buildString {
+                append(labels.text("threshold_description"))
+                append("\n")
+                append(labels.text("threshold_latency"))
+                append(" ")
+                append(assessment.latencyScore)
+                append(" · ")
+                append(labels.text("threshold_blink"))
+                append(" ")
+                append(assessment.blinkScore)
+                append(" · ")
+                append(labels.text("threshold_gaze"))
+                append(" ")
+                append(assessment.gazeScore)
+                append(" · ")
+                append(labels.text("threshold_audio"))
+                append(" ")
+                append(assessment.audioScore)
+            }
+        }
+        updateSegmentLabel(snapshot)
+    }
+
+    private fun updateSegmentLabel(snapshot: SignalSnapshot) {
+        if (!::segmentLabel.isInitialized || !recording) return
+        val latency = snapshot.responseLatencyMillis?.let { formatDecimal(it / 1_000.0) }
+        segmentLabel.text = when {
+            snapshot.speakingByLip -> labels.text("lip_moving")
+            snapshot.faceDetected -> labels.formatted(
+                "landmark_count",
+                snapshot.blendshapeCount,
+                latency ?: labels.text("latency_unknown")
+            )
+            latency != null -> labels.formatted("latency_segment", latency)
+            else -> labels.text("face_missing")
+        }
+    }
+
+    private fun formatDecimal(value: Double, digits: Int = 1): String =
+        String.format(Locale.getDefault(), "%.$digits" + "f", value)
+
+    private fun saveSnapshot(uri: Uri) {
+        try {
+            val output = contentResolver.openOutputStream(uri)
+                ?: throw IOException("The selected document could not be opened.")
+            output.use { it.write(SignalExport.toJson(currentSnapshot).toByteArray(Charsets.UTF_8)) }
+            setStatus(labels.text("status_record_saved"))
+        } catch (error: IOException) {
+            setStatus(labels.formatted("status_save_error", error.localizedMessage ?: error.javaClass.simpleName))
+        } catch (error: SecurityException) {
+            setStatus(labels.formatted("status_save_error", error.localizedMessage ?: error.javaClass.simpleName))
+        }
+    }
+
+    private fun updateRecordBadge() {
+        val duration = formatDuration(recordingSeconds)
+        recBadge.text = labels.formatted("record_timer", duration)
+        if (::recordDurationValue.isInitialized) recordDurationValue.text = duration
+        currentSnapshot = currentSnapshot.copy(recordingDurationMillis = recordingSeconds * 1_000L)
+        updateSnapshot(currentSnapshot)
+    }
+
+    private fun formatDuration(seconds: Int): String =
+        String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
+
+    private fun setStatus(message: String) {
+        if (::statusLabel.isInitialized) statusLabel.text = message
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun modeButton(label: String) = MaterialButton(this).apply {
+        id = View.generateViewId()
+        text = label
+        isAllCaps = false
+        isCheckable = true
+        textSize = 12f
+        cornerRadius = dp(8)
+        setTextColor(Color.WHITE)
+        backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(28, 29, 28))
+        strokeWidth = dp(1)
+        strokeColor = android.content.res.ColorStateList.valueOf(Color.rgb(74, 75, 72))
+        insetTop = 0
+        insetBottom = 0
+    }
+
+    private fun circleControl(symbol: String, description: String, size: Int, color: Int) =
+        TextView(this).apply {
+            text = symbol
+            textSize = 23f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            contentDescription = description
+            background = roundedBackground(color, dp(size / 2), Color.rgb(73, 74, 71))
+            isClickable = true
+            isFocusable = true
+        }
+
+    private fun textView(sizeSp: Float, color: Int) = MaterialTextView(this).apply {
+        textSize = sizeSp
+        setTextColor(color)
+        includeFontPadding = true
+    }
+
+    private fun roundedBackground(
+        color: Int,
+        radius: Int,
+        strokeColor: Int? = null
+    ) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius.toFloat()
+        if (strokeColor != null) setStroke(dp(1), strokeColor)
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private class FaceGuideView(context: android.content.Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(120, 171, 173, 168)
+            style = Paint.Style.STROKE
+            strokeWidth = resources.displayMetrics.density
+            pathEffect = DashPathEffect(floatArrayOf(5f * resources.displayMetrics.density, 4f * resources.displayMetrics.density), 0f)
+        }
+        private val bounds = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val ovalWidth = width * 0.34f
+            val ovalHeight = height * 0.52f
+            bounds.set(
+                (width - ovalWidth) / 2f,
+                (height - ovalHeight) / 2f,
+                (width + ovalWidth) / 2f,
+                (height + ovalHeight) / 2f
+            )
+            canvas.drawOval(bounds, paint)
+        }
+    }
+}
