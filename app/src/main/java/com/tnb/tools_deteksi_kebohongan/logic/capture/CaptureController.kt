@@ -20,6 +20,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.FaceSignalAnalyzer
 import com.tnb.tools_deteksi_kebohongan.logic.audio.AudioLevelMonitor
+import com.tnb.tools_deteksi_kebohongan.logic.audio.MicrophoneSource
 import com.tnb.tools_deteksi_kebohongan.logic.audio.VoiceMetrics
 import com.tnb.tools_deteksi_kebohongan.logic.speech.WhisperNative
 import com.tnb.tools_deteksi_kebohongan.logic.model.SignalSnapshot
@@ -39,6 +40,7 @@ class CaptureController(
     private val onSignal: (SignalSnapshot) -> Unit,
     private val onCameraState: (CameraState) -> Unit,
     private val onAudioUnavailable: () -> Unit,
+    private val onMicrophoneSource: (MicrophoneSource) -> Unit,
     private val onRecordingState: (Boolean) -> Unit,
     private val onTranscriptStatus: (String) -> Unit,
     private val onTranscript: (String) -> Unit
@@ -101,7 +103,8 @@ class CaptureController(
                         setRecording(metrics.speaking)
                     }
                 },
-                onSegment = { samples -> transcribeSegment(samples) }
+                onSegment = { samples -> transcribeSegment(samples) },
+                onSourceChanged = onMicrophoneSource
             )
             return true
         } catch (error: IllegalStateException) {
@@ -122,7 +125,8 @@ class CaptureController(
             try {
                 audioMonitor.start(
                     onObservation = { metrics -> voiceMetrics = metrics },
-                    onSegment = { samples -> transcribeSegment(samples) }
+                    onSegment = { samples -> transcribeSegment(samples) },
+                    onSourceChanged = onMicrophoneSource
                 )
                 audioStarted = true
             } catch (error: IllegalStateException) {

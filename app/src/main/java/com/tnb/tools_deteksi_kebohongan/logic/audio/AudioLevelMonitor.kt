@@ -12,13 +12,18 @@ import kotlin.concurrent.thread
 
 class AudioLevelMonitor(private val context: Context) {
     private val running = AtomicBoolean(false)
+    private val sourceManager = MicrophoneSourceManager(context)
     private var recorder: AudioRecord? = null
     private var worker: Thread? = null
     private val segmentLock = Any()
     private val segmentSamples = ArrayList<Float>(SAMPLE_RATE * 30)
     private var segmentCallback: ((FloatArray) -> Unit)? = null
 
-    fun start(onObservation: (VoiceMetrics) -> Unit, onSegment: (FloatArray) -> Unit) {
+    fun start(
+        onObservation: (VoiceMetrics) -> Unit,
+        onSegment: (FloatArray) -> Unit,
+        onSourceChanged: (MicrophoneSource) -> Unit
+    ) {
         if (running.get()) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
@@ -38,9 +43,14 @@ class AudioLevelMonitor(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT,
             maxOf(minimumBuffer, SAMPLE_RATE / 2)
         )
+        var selectedSource = sourceManager.selectedSource()
         try {
             check(audioRecord.state == AudioRecord.STATE_INITIALIZED) {
                 "AudioRecord could not be initialized."
+            }
+            if (selectedSource.device != null && !audioRecord.setPreferredDevice(selectedSource.device)) {
+                selectedSource = sourceManager.availableSources().first().copy(fallback = true)
+                sourceManager.select(sourceManager.availableSources().first())
             }
             audioRecord.startRecording()
         } catch (error: RuntimeException) {
@@ -48,6 +58,7 @@ class AudioLevelMonitor(private val context: Context) {
             throw error
         }
         recorder = audioRecord
+        onSourceChanged(selectedSource)
         segmentCallback = onSegment
         synchronized(segmentLock) {
             segmentSamples.clear()
