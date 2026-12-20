@@ -35,6 +35,7 @@
   "status_camera_error": "Kamera tidak tersedia. Coba mode manual.",
   "status_model_error": "Model analisis wajah gagal dimuat.",
   "status_frame_error": "Analisis frame kamera gagal berulang. Tekan ganti kamera untuk mencoba lagi.",
+  "status_frame_error_detail": "Analisis kamera gagal (%1$s). Tekan ganti kamera untuk mencoba lagi.",
   "status_record_saved": "Ringkasan rekaman berhasil disimpan.",
   "status_save_error": "Ringkasan gagal disimpan: %1$s",
   "result_title": "Ringkasan sesi",

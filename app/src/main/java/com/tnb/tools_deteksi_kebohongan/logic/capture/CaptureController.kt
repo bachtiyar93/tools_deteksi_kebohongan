@@ -44,6 +44,7 @@ class CaptureController(
     private val onCameraState: (CameraState) -> Unit,
     private val onAudioUnavailable: () -> Unit,
     private val onMicrophoneSource: (MicrophoneSource) -> Unit,
+    private val onFrameError: (String) -> Unit,
     private val onRecordingState: (Boolean) -> Unit,
     private val onTranscriptStatus: (String) -> Unit,
     private val onTranscript: (String) -> Unit
@@ -250,10 +251,14 @@ class CaptureController(
             return
         }
         var mediaImage: com.google.mediapipe.framework.image.MPImage? = null
+        var processingStage = "camera frame access"
         try {
             val image: Image = proxy.image ?: return
+            processingStage = "FaceLandmarker initialization"
             val landmarker = faceLandmarker ?: createLandmarker().also { faceLandmarker = it }
+            processingStage = "MediaPipe image conversion"
             mediaImage = MediaImageBuilder(image).build()
+            processingStage = "frame rotation setup"
             val processingOptions = ImageProcessingOptions.builder()
                 .setRotationDegrees(proxy.imageInfo.rotationDegrees)
                 .build()
@@ -262,7 +267,9 @@ class CaptureController(
                 lastTimestamp + 1L
             )
             lastTimestamp = timestamp
+            processingStage = "FaceLandmarker inference"
             val result = landmarker.detectForVideo(mediaImage, processingOptions, timestamp)
+            processingStage = "blendshape extraction"
             val shapes = result.faceBlendshapes()
                 .orElse(emptyList())
                 .firstOrNull()
@@ -278,7 +285,8 @@ class CaptureController(
                 val failures = consecutiveFrameFailures.incrementAndGet()
                 Log.e(
                     TAG,
-                    "Face frame processing failed ($failures/$MAX_CONSECUTIVE_FRAME_FAILURES; " +
+                    "Face frame processing failed at $processingStage " +
+                        "($failures/$MAX_CONSECUTIVE_FRAME_FAILURES; " +
                         "size=${proxy.width}x${proxy.height}, format=${proxy.format}, " +
                         "rotation=${proxy.imageInfo.rotationDegrees}).",
                     error
@@ -286,6 +294,8 @@ class CaptureController(
                 if (failures >= MAX_CONSECUTIVE_FRAME_FAILURES) {
                     frameProcessingFailed = true
                     onCameraState(CameraState.FRAME_ERROR)
+                    val detail = error.message?.take(120) ?: error.javaClass.simpleName
+                    onFrameError("$processingStage: $detail")
                 }
             }
         } finally {

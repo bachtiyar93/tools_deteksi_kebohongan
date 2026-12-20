@@ -35,6 +35,7 @@
   "status_camera_error": "Camera is unavailable. Try manual mode.",
   "status_model_error": "The face analysis model could not be loaded.",
   "status_frame_error": "Camera frame analysis repeatedly failed. Switch cameras to retry.",
+  "status_frame_error_detail": "Camera analysis failed (%1$s). Switch cameras to retry.",
   "status_record_saved": "Recording summary saved.",
   "status_save_error": "Could not save the summary: %1$s",
   "result_title": "Session summary",

@@ -6,6 +6,8 @@ import android.media.AudioManager
 import android.os.Build
 import java.util.Locale
 
+import androidx.core.content.edit
+
 data class MicrophoneSource(
     val key: String,
     val device: AudioDeviceInfo?,
@@ -32,7 +34,7 @@ class MicrophoneSourceManager(context: Context) {
                         device.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> "microphone_bluetooth"
                     device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET -> "microphone_wired"
                     device.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                        device.type == AudioDeviceInfo.TYPE_USB_HEADSET -> "microphone_usb"
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && device.type == AudioDeviceInfo.TYPE_USB_HEADSET) -> "microphone_usb"
                     else -> "microphone_phone"
                 }
                 val name = device.productName?.toString()?.trim().orEmpty()
@@ -58,10 +60,9 @@ class MicrophoneSourceManager(context: Context) {
     }
 
     fun select(source: MicrophoneSource) {
-        preferences.edit().putString(
-            KEY_SELECTED,
-            if (source.device == null) null else source.key
-        ).apply()
+        preferences.edit {
+            putString(KEY_SELECTED, if (source.device == null) null else source.key)
+        }
     }
 
     private fun defaultSource() = MicrophoneSource(
@@ -74,9 +75,11 @@ class MicrophoneSourceManager(context: Context) {
         val types = mutableSetOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_USB_DEVICE,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            types.add(AudioDeviceInfo.TYPE_USB_HEADSET)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             types.add(AudioDeviceInfo.TYPE_BLE_HEADSET)
         }

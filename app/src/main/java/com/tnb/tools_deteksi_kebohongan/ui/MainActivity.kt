@@ -955,6 +955,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
+            onFrameError = { detail ->
+                runOnUiThread {
+                    setStatus(labels.formatted("status_frame_error_detail", detail))
+                }
+            },
             onRecordingState = { active ->
                 runOnUiThread { updateRecordingState(active) }
             },

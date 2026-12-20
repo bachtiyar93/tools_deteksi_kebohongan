@@ -1,11 +1,23 @@
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.ktlint.plugin)
 }
 
 android {
     namespace = "com.tnb.tools_deteksi_kebohongan"
-    compileSdk {
-        version = release(37)
+    compileSdk = 37
+
+    lint {
+        abortOnError = true
+        warningsAsErrors = true
+        checkDependencies = true
+        disable +=
+            setOf(
+                "AndroidGradlePluginVersion",
+                "GradleDependency",
+                "OldTargetApi",
+                "Aligned16KB",
+            )
     }
 
     defaultConfig {
@@ -62,4 +74,10 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
+}
+
+ktlint {
+    android.set(true)
+    outputToConsole.set(true)
+    ignoreFailures.set(false)
 }

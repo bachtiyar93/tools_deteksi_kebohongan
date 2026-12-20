@@ -1,25 +1,26 @@
 package com.tnb.tools_deteksi_kebohongan.logic.analysis
 
 import android.content.Context
+import androidx.core.content.edit
 
 class PersonalBaselineStore(context: Context) {
     private val preferences = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     fun save(baseline: PersonalBaseline) {
-        preferences.edit()
-            .putFloat("blink_mean", baseline.blinkPerMinute)
-            .putFloat("blink_deviation", baseline.blinkDeviation)
-            .putFloat("gaze_deviation", baseline.gazeDeviationRate)
-            .putFloat("audio_mean", baseline.audioRms)
-            .putFloat("audio_deviation", baseline.audioDeviation)
-            .putFloat("pitch_mean", baseline.pitchHz)
-            .putFloat("pitch_deviation", baseline.pitchDeviation)
-            .putFloat("mouth_mean", baseline.mouthActivity)
-            .putFloat("mouth_deviation", baseline.mouthDeviation)
-            .putFloat("latency_mean", baseline.latencyMillis)
-            .putFloat("latency_deviation", baseline.latencyDeviation)
-            .putBoolean("calibrated", true)
-            .apply()
+        preferences.edit {
+            putFloat("blink_mean", baseline.blinkPerMinute)
+            putFloat("blink_deviation", baseline.blinkDeviation)
+            putFloat("gaze_deviation", baseline.gazeDeviationRate)
+            putFloat("audio_mean", baseline.audioRms)
+            putFloat("audio_deviation", baseline.audioDeviation)
+            putFloat("pitch_mean", baseline.pitchHz)
+            putFloat("pitch_deviation", baseline.pitchDeviation)
+            putFloat("mouth_mean", baseline.mouthActivity)
+            putFloat("mouth_deviation", baseline.mouthDeviation)
+            putFloat("latency_mean", baseline.latencyMillis)
+            putFloat("latency_deviation", baseline.latencyDeviation)
+            putBoolean("calibrated", true)
+        }
     }
 
     fun load(): PersonalBaseline? {
@@ -40,7 +41,7 @@ class PersonalBaselineStore(context: Context) {
     }
 
     fun clear() {
-        preferences.edit().clear().apply()
+        preferences.edit { clear() }
     }
 
     companion object {

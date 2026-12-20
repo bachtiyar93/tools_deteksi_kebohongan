@@ -9,6 +9,7 @@ material = "1.14.0"
 cameraX = "1.4.2"
 constraintLayout = "2.2.1"
 mediaPipe = "0.10.21"
+ktlint = "12.1.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -26,3 +27,4 @@ mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision"
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
+ktlint-plugin = { id = "org.jlleitschuh.gradle.ktlint", version.ref = "ktlint" }
