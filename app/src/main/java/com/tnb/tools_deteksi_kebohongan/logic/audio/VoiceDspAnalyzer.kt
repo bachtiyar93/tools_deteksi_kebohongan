@@ -21,7 +21,7 @@ class VoiceDspAnalyzer(
     private val cumulativeDifference = DoubleArray(maxLag + 1)
     private var speechCandidateAt = 0L
     private var lastSpeechAt = 0L
-    private var silenceStartedAt = SystemClock.elapsedRealtime()
+    private var silenceStartedAt: Long? = null
     private var speaking = false
     private var responseLatencyMillis: Long? = null
 
@@ -47,7 +47,11 @@ class VoiceDspAnalyzer(
             lastSpeechAt = now
             if (!speaking && now - speechCandidateAt >= SPEECH_ONSET_MILLIS) {
                 speaking = true
-                responseLatencyMillis = (speechCandidateAt - silenceStartedAt).coerceAtLeast(0L)
+                responseLatencyMillis = silenceStartedAt?.let {
+                    val gap = (speechCandidateAt - it).coerceAtLeast(0L)
+                    gap.takeIf { it <= MAX_RESPONSE_GAP_MILLIS }
+                }
+                silenceStartedAt = null
             }
         } else {
             speechCandidateAt = 0L
@@ -116,5 +120,6 @@ class VoiceDspAnalyzer(
         private const val YIN_THRESHOLD = 0.15
         private const val SPEECH_ONSET_MILLIS = 120L
         private const val SPEECH_SILENCE_MILLIS = 900L
+        private const val MAX_RESPONSE_GAP_MILLIS = 15_000L
     }
 }

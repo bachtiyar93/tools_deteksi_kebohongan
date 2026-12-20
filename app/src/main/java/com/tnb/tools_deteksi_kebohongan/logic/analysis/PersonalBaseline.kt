@@ -19,14 +19,20 @@ data class PersonalBaseline(
 
 class PersonalBaselineCollector {
     private val samples = mutableListOf<SignalSnapshot>()
+    private var lastSampleAtMillis = 0L
 
     fun add(snapshot: SignalSnapshot) {
+        if (snapshot.capturedAtMillis - lastSampleAtMillis < MIN_SAMPLE_INTERVAL_MILLIS) return
         if (snapshot.faceDetected || snapshot.audioRms > 0f) {
             samples.add(snapshot)
+            lastSampleAtMillis = snapshot.capturedAtMillis
         }
     }
 
-    fun reset() = samples.clear()
+    fun reset() {
+        samples.clear()
+        lastSampleAtMillis = 0L
+    }
 
     fun build(): PersonalBaseline? {
         if (samples.size < 3) return null
@@ -36,7 +42,7 @@ class PersonalBaselineCollector {
         val pitchValues = samples.mapNotNull { it.pitchHz }
         val latencyValues = samples.mapNotNull { it.responseLatencyMillis?.toFloat() }
 
-        val blinkMean = mean(blinkValues)
+        val blinkMean = blinkValues.takeLast(BLINK_AVERAGE_SAMPLE_COUNT).average().toFloat()
         val audioMean = mean(audioValues)
         val mouthMean = mean(mouthValues)
         val pitchMean = if (pitchValues.isEmpty()) 180f else mean(pitchValues)
@@ -75,5 +81,10 @@ class PersonalBaselineCollector {
         val variance = values.fold(0f) { sum, value -> sum + (value - mean) * (value - mean) } /
             (values.size - 1)
         return kotlin.math.sqrt(variance)
+    }
+
+    companion object {
+        private const val MIN_SAMPLE_INTERVAL_MILLIS = 1_000L
+        private const val BLINK_AVERAGE_SAMPLE_COUNT = 5
     }
 }

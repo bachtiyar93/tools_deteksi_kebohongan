@@ -24,14 +24,17 @@ import com.tnb.tools_deteksi_kebohongan.logic.audio.MicrophoneSource
 import com.tnb.tools_deteksi_kebohongan.logic.audio.VoiceMetrics
 import com.tnb.tools_deteksi_kebohongan.logic.speech.WhisperNative
 import com.tnb.tools_deteksi_kebohongan.logic.model.SignalSnapshot
+import java.io.IOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class CameraState {
     READY,
     ERROR,
-    MODEL_ERROR
+    MODEL_ERROR,
+    FRAME_ERROR
 }
 
 class CaptureController(
@@ -47,12 +50,16 @@ class CaptureController(
 ) {
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val frameInFlight = AtomicBoolean(false)
+    private val consecutiveFrameFailures = AtomicInteger(0)
     private val signalAnalyzer = FaceSignalAnalyzer()
     private val audioMonitor = AudioLevelMonitor(context)
     private val whisperNative = WhisperNative(context)
     @Volatile private var isRecording = false
     @Volatile private var automaticListening = false
     @Volatile private var voiceMetrics = VoiceMetrics()
+    @Volatile private var whisperReady: Boolean? = null
+    @Volatile private var modelFailed = false
+    @Volatile private var frameProcessingFailed = false
     private var faceLandmarker: FaceLandmarker? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var previewView: PreviewView? = null
@@ -60,7 +67,10 @@ class CaptureController(
     private var lastTimestamp = 0L
 
     init {
-        whisperNative.prepare { }
+        whisperNative.prepare { ready ->
+            whisperReady = ready
+            if (!ready) onTranscriptStatus("unavailable")
+        }
     }
 
     fun bind(preview: PreviewView, frontCamera: Boolean = false) {
@@ -87,6 +97,13 @@ class CaptureController(
 
     fun switchCamera() {
         isFrontCamera = !isFrontCamera
+        if (modelFailed || frameProcessingFailed) {
+            faceLandmarker?.close()
+            faceLandmarker = null
+            modelFailed = false
+            frameProcessingFailed = false
+            consecutiveFrameFailures.set(0)
+        }
         bindUseCases()
     }
 
@@ -172,10 +189,16 @@ class CaptureController(
     private fun setRecording(active: Boolean) {
         if (isRecording == active) return
         isRecording = active
+        if (active) signalAnalyzer.reset()
         onRecordingState(active)
     }
 
     private fun transcribeSegment(samples: FloatArray) {
+        if (whisperReady == false) {
+            onTranscriptStatus("unavailable")
+            onTranscript("")
+            return
+        }
         onTranscriptStatus("processing")
         whisperNative.transcribe(samples) { text ->
             onTranscriptStatus(if (text.isBlank()) "empty" else "complete")
@@ -222,7 +245,7 @@ class CaptureController(
 
     @OptIn(markerClass = [ExperimentalGetImage::class])
     private fun analyzeFrame(proxy: ImageProxy) {
-        if (!isRecording || !frameInFlight.compareAndSet(false, true)) {
+        if (modelFailed || frameProcessingFailed || !frameInFlight.compareAndSet(false, true)) {
             proxy.close()
             return
         }
@@ -246,9 +269,25 @@ class CaptureController(
                 ?.associate { category -> category.categoryName() to category.score() }
                 .orEmpty()
             onSignal(signalAnalyzer.analyze(shapes, voiceMetrics))
+            consecutiveFrameFailures.set(0)
         } catch (error: RuntimeException) {
-            Log.e(TAG, "Face landmark processing failed.", error)
-            onCameraState(CameraState.MODEL_ERROR)
+            if (modelFailed) {
+                Log.e(TAG, "FaceLandmarker model initialization failed.", error)
+                onCameraState(CameraState.MODEL_ERROR)
+            } else {
+                val failures = consecutiveFrameFailures.incrementAndGet()
+                Log.e(
+                    TAG,
+                    "Face frame processing failed ($failures/$MAX_CONSECUTIVE_FRAME_FAILURES; " +
+                        "size=${proxy.width}x${proxy.height}, format=${proxy.format}, " +
+                        "rotation=${proxy.imageInfo.rotationDegrees}).",
+                    error
+                )
+                if (failures >= MAX_CONSECUTIVE_FRAME_FAILURES) {
+                    frameProcessingFailed = true
+                    onCameraState(CameraState.FRAME_ERROR)
+                }
+            }
         } finally {
             mediaImage?.close()
             proxy.close()
@@ -258,6 +297,9 @@ class CaptureController(
 
     private fun createLandmarker(): FaceLandmarker {
         return try {
+            context.assets.open(MODEL_FILE).use { asset ->
+                check(asset.read() >= 0) { "FaceLandmarker model asset is empty." }
+            }
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath(MODEL_FILE)
                 .build()
@@ -269,13 +311,19 @@ class CaptureController(
                 .build()
             FaceLandmarker.createFromOptions(context, options)
         } catch (error: RuntimeException) {
-            onCameraState(CameraState.MODEL_ERROR)
+            modelFailed = true
+            Log.e(TAG, "Could not initialize FaceLandmarker from $MODEL_FILE.", error)
             throw error
+        } catch (error: IOException) {
+            modelFailed = true
+            Log.e(TAG, "Could not read FaceLandmarker asset $MODEL_FILE.", error)
+            throw IllegalStateException("Could not read FaceLandmarker asset $MODEL_FILE.", error)
         }
     }
 
     companion object {
         private const val TAG = "CaptureController"
         private const val MODEL_FILE = "face_landmarker.task"
+        private const val MAX_CONSECUTIVE_FRAME_FAILURES = 3
     }
 }

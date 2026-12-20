@@ -15,17 +15,27 @@ class WhisperNative(private val context: Context) : AutoCloseable {
 
     fun prepare(onReady: (Boolean) -> Unit) {
         executor.execute {
-            val modelFile = copyModelFromAssets()
-            contextPointer = if (modelFile != null) initModel(modelFile.absolutePath) else 0L
-            onReady(contextPointer != 0L)
+            val ready = try {
+                val modelFile = copyModelFromAssets()
+                contextPointer = if (modelFile != null) initModel(modelFile.absolutePath) else 0L
+                contextPointer != 0L
+            } catch (_: RuntimeException) {
+                contextPointer = 0L
+                false
+            }
+            onReady(ready)
         }
     }
 
     fun transcribe(samples: FloatArray, onText: (String) -> Unit) {
         executor.execute {
             val pointer = contextPointer
-            val text = if (pointer != 0L) transcribe(pointer, samples).trim() else ""
-            if (text.isNotEmpty()) onText(text)
+            val text = try {
+                if (pointer != 0L) transcribe(pointer, samples).trim() else ""
+            } catch (_: RuntimeException) {
+                ""
+            }
+            onText(text)
         }
     }
 

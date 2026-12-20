@@ -4,17 +4,24 @@ import com.tnb.tools_deteksi_kebohongan.logic.model.GazeDirection
 import com.tnb.tools_deteksi_kebohongan.logic.model.SignalSnapshot
 import com.tnb.tools_deteksi_kebohongan.logic.audio.VoiceMetrics
 import java.util.ArrayDeque
+import kotlin.math.roundToInt
 
 class FaceSignalAnalyzer {
     private val blinkEvents = ArrayDeque<Long>()
     private var wasBlinking = false
+    private var observationStartedAt: Long? = null
     private val blinkThreshold = 0.55f
+    private val minBlinkWindowMillis = 10_000L
 
+    @Synchronized
     fun analyze(
         blendshapes: Map<String, Float>,
         voiceMetrics: VoiceMetrics = VoiceMetrics()
     ): SignalSnapshot {
         val now = System.currentTimeMillis()
+        if (observationStartedAt == null && blendshapes.isNotEmpty()) {
+            observationStartedAt = now
+        }
         val blinking = maxOf(
             blendshapes["eyeBlinkLeft"] ?: 0f,
             blendshapes["eyeBlinkRight"] ?: 0f
@@ -24,6 +31,10 @@ class FaceSignalAnalyzer {
         while (blinkEvents.isNotEmpty() && now - blinkEvents.first() >= 60_000L) {
             blinkEvents.removeFirst()
         }
+        val observedMillis = observationStartedAt?.let { now - it } ?: 0L
+        val blinkWindowMillis = observedMillis.coerceIn(minBlinkWindowMillis, 60_000L)
+        val blinkRatePerMinute = (blinkEvents.size * 60_000.0 / blinkWindowMillis)
+            .roundToInt()
         val mouthActivity = maxOf(
             blendshapes["jawOpen"] ?: 0f,
             blendshapes["mouthOpen"] ?: 0f,
@@ -39,7 +50,7 @@ class FaceSignalAnalyzer {
         ).coerceIn(0f, 1f)
 
         return SignalSnapshot(
-            blinkRatePerMinute = blinkEvents.size,
+            blinkRatePerMinute = blinkRatePerMinute,
             gazeDirection = estimateGaze(blendshapes),
             faceDetected = blendshapes.isNotEmpty(),
             blendshapes = blendshapes.toMap(),
@@ -56,9 +67,11 @@ class FaceSignalAnalyzer {
     fun analyze(blendshapes: Map<String, Float>, audioRms: Float): SignalSnapshot =
         analyze(blendshapes, VoiceMetrics(intensityRms = audioRms))
 
+    @Synchronized
     fun reset() {
         blinkEvents.clear()
         wasBlinking = false
+        observationStartedAt = null
     }
 
     private fun estimateGaze(scores: Map<String, Float>): GazeDirection {

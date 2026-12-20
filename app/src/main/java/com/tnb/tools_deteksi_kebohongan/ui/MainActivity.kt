@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recBadge: TextView
     private lateinit var cameraLabel: TextView
     private lateinit var statusLabel: TextView
+    private lateinit var audioLevelBar: ProgressBar
     private lateinit var blinkValue: TextView
     private lateinit var gazeValue: TextView
     private lateinit var blendshapeValue: TextView
@@ -324,11 +326,14 @@ class MainActivity : AppCompatActivity() {
         updateMicrophoneButton(microphoneSourceManager.selectedSource())
         val guideLabel = textView(11f, Color.rgb(229, 229, 224)).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(8))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             text = labels.text("camera_back")
+            background = roundedBackground(Color.argb(150, 25, 26, 25), dp(12))
         }
         cameraLabel = guideLabel
-        frame.addView(guideLabel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        frame.addView(guideLabel, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(10)
+        })
 
         val controlSize = if (tinyLayout) 34 else 40
         val controls = LinearLayout(this).apply {
@@ -376,7 +381,7 @@ class MainActivity : AppCompatActivity() {
         }
         controls.addView(cameraSwitchButton, LinearLayout.LayoutParams(dp(controlSize), dp(controlSize)))
         frame.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = dp(42)
+            bottomMargin = dp(if (tinyLayout) 8 else 12)
         })
         updateRecordControl()
 
@@ -415,13 +420,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addStatus(parent: LinearLayout) {
+        val statusContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
         statusLabel = textView(if (compactLayout) 10f else 11f, Color.rgb(210, 211, 206)).apply {
             gravity = Gravity.CENTER
             maxLines = 2
             text = labels.text("status_ready")
             setPadding(dp(8), 0, dp(8), 0)
         }
-        parent.addView(statusLabel, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 26 else if (compactLayout) 34 else 38)).apply {
+        statusContainer.addView(statusLabel, LinearLayout.LayoutParams(-1, 0, 1f))
+        audioLevelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(Color.rgb(126, 198, 149))
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(54, 55, 52))
+        }
+        statusContainer.addView(audioLevelBar, LinearLayout.LayoutParams(-1, dp(4)).apply {
+            marginStart = dp(8)
+            marginEnd = dp(8)
+        })
+        parent.addView(statusContainer, LinearLayout.LayoutParams(-1, dp(if (tinyLayout) 30 else if (compactLayout) 36 else 40)).apply {
             bottomMargin = dp(if (tinyLayout) 2 else 4)
         })
     }
@@ -521,8 +541,13 @@ class MainActivity : AppCompatActivity() {
         val latencyCard = metricCard(labels.text("response_latency_label"), labels.text("latency_unknown"), 15f).also {
             responseLatencyValue = it.second
         }
-        val audioCard = metricCard(labels.text("voice_metrics_label"), labels.formatted("voice_metrics_value", "-", "-", "-"), 11f).also {
+        val audioCard = metricCard(
+            labels.text("voice_metrics_label"),
+            labels.formatted("voice_metrics_value", "-", "-", "-"),
+            10f
+        ).also {
             audioValue = it.second
+            audioValue.maxLines = 2
         }
         val detailRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         detailRow.addView(latencyCard.first, LinearLayout.LayoutParams(0, dp(58), 1f).apply { marginEnd = dp(4) })
@@ -894,20 +919,14 @@ class MainActivity : AppCompatActivity() {
             this,
             onSignal = { snapshot ->
                 runOnUiThread {
-                    if (!manualMode || recording) {
-                        if (calibrating) baselineCollector.add(snapshot)
-                        val preservedText = currentSnapshot.speechText
-                        val preservedDuration = currentSnapshot.recordingDurationMillis
-                        currentSnapshot = snapshot.copy(
-                            speechText = preservedText,
-                            recordingDurationMillis = preservedDuration
-                        )
-                        updateSnapshot(snapshot.copy(
-                            speechText = preservedText,
-                            recordingDurationMillis = preservedDuration
-                        ))
-                        updateSegmentLabel(snapshot)
-                    }
+                    if (calibrating && recording) baselineCollector.add(snapshot)
+                    val liveSnapshot = snapshot.copy(
+                        speechText = currentSnapshot.speechText,
+                        recordingDurationMillis = currentSnapshot.recordingDurationMillis
+                    )
+                    currentSnapshot = liveSnapshot
+                    updateSnapshot(liveSnapshot)
+                    updateSegmentLabel(liveSnapshot)
                 }
             },
             onCameraState = { state ->
@@ -921,6 +940,7 @@ class MainActivity : AppCompatActivity() {
                             setStatus(labels.text("status_camera_error"))
                         }
                         CameraState.MODEL_ERROR -> setStatus(labels.text("status_model_error"))
+                        CameraState.FRAME_ERROR -> setStatus(labels.text("status_frame_error"))
                     }
                 }
             },
@@ -943,19 +963,21 @@ class MainActivity : AppCompatActivity() {
                     transcriptView.text = when (status) {
                         "processing" -> labels.text("speech_processing")
                         "empty" -> labels.text("speech_not_detected")
+                        "unavailable" -> labels.text("speech_model_unavailable")
                         else -> transcriptView.text
                     }
                 }
             },
             onTranscript = { text ->
                 runOnUiThread {
-                    val combinedText = when {
-                        text.isBlank() -> ""
-                        currentSnapshot.speechText.isBlank() -> text
-                        else -> "${currentSnapshot.speechText} $text"
+                    if (text.isBlank()) return@runOnUiThread
+                    val combinedText = if (currentSnapshot.speechText.isBlank()) {
+                        text
+                    } else {
+                        "${currentSnapshot.speechText} $text"
                     }
                     currentSnapshot = currentSnapshot.copy(speechText = combinedText)
-                    transcriptView.text = combinedText.ifBlank { labels.text("speech_not_detected") }
+                    transcriptView.text = combinedText
                     updateSnapshot(currentSnapshot)
                     if (text.isNotBlank()) segmentLabel.text = text
                 }
@@ -1028,9 +1050,17 @@ class MainActivity : AppCompatActivity() {
             recording -> stopDescription
             else -> recordDescription
         }
+        if (::microphoneButton.isInitialized) {
+            microphoneButton.imageTintList = android.content.res.ColorStateList.valueOf(
+                if (automaticListening || recording) Color.rgb(126, 198, 149) else Color.WHITE
+            )
+        }
     }
 
     private fun updateSnapshot(snapshot: SignalSnapshot) {
+        if (::audioLevelBar.isInitialized) {
+            audioLevelBar.progress = (snapshot.audioRms * 500f).toInt().coerceIn(0, 100)
+        }
         blinkValue.text = String.format(Locale.getDefault(), "%d", snapshot.blinkRatePerMinute)
         val latency = snapshot.responseLatencyMillis?.let { formatDecimal(it / 1_000.0) }
         responseLatencyValue.text = latency?.let { labels.formatted("response_latency_value", it) }
