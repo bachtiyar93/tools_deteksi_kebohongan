@@ -29,6 +29,11 @@ class FaceSignalAnalyzer {
             blendshapes["mouthOpen"] ?: 0f,
             blendshapes["mouthFunnel"] ?: 0f,
             blendshapes["mouthPucker"] ?: 0f,
+            blendshapes["mouthClose"] ?: 0f,
+            blendshapes["mouthSmileLeft"] ?: 0f,
+            blendshapes["mouthSmileRight"] ?: 0f,
+            blendshapes["mouthPressLeft"] ?: 0f,
+            blendshapes["mouthPressRight"] ?: 0f,
             blendshapes["mouthLeft"] ?: 0f,
             blendshapes["mouthRight"] ?: 0f
         ).coerceIn(0f, 1f)

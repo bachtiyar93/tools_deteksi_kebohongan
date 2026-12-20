@@ -60,6 +60,13 @@ Java_com_tnb_tools_1deteksi_1kebohongan_logic_speech_WhisperNative_transcribe(
     params.print_special = false;
     params.language = "id";
     params.detect_language = false;
+    params.initial_prompt = "Percakapan dalam Bahasa Indonesia:";
+    params.suppress_blank = true;
+    params.suppress_nst = true;
+    params.temperature = 0.0f;
+    params.temperature_inc = 0.0f;
+    params.no_speech_thold = 0.45f;
+    params.entropy_thold = 2.4f;
 
     if (whisper_full(context, params, samples.data(), sample_count) != 0) {
         return env->NewStringUTF(empty_string);

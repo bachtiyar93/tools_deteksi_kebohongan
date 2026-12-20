@@ -640,8 +640,16 @@ class MainActivity : AppCompatActivity() {
             onSignal = { snapshot ->
                 runOnUiThread {
                     if (!manualMode || recording) {
-                        currentSnapshot = snapshot
-                        updateSnapshot(snapshot)
+                        val preservedText = currentSnapshot.speechText
+                        val preservedDuration = currentSnapshot.recordingDurationMillis
+                        currentSnapshot = snapshot.copy(
+                            speechText = preservedText,
+                            recordingDurationMillis = preservedDuration
+                        )
+                        updateSnapshot(snapshot.copy(
+                            speechText = preservedText,
+                            recordingDurationMillis = preservedDuration
+                        ))
                         updateSegmentLabel(snapshot)
                     }
                 }
@@ -677,8 +685,13 @@ class MainActivity : AppCompatActivity() {
             },
             onTranscript = { text ->
                 runOnUiThread {
-                    currentSnapshot = currentSnapshot.copy(speechText = text)
-                    transcriptView.text = text
+                    val combinedText = when {
+                        text.isBlank() -> ""
+                        currentSnapshot.speechText.isBlank() -> text
+                        else -> "${currentSnapshot.speechText} $text"
+                    }
+                    currentSnapshot = currentSnapshot.copy(speechText = combinedText)
+                    transcriptView.text = combinedText.ifBlank { labels.text("speech_not_detected") }
                     updateSnapshot(currentSnapshot)
                     if (text.isNotBlank()) segmentLabel.text = text
                 }
@@ -694,6 +707,9 @@ class MainActivity : AppCompatActivity() {
         recording = active
         if (active) {
             recordingSeconds = 0
+            currentSnapshot = SignalSnapshot()
+            transcriptView.text = labels.text("speech_transcript_empty")
+            updateSnapshot(currentSnapshot)
             recBadge.visibility = View.VISIBLE
             updateRecordBadge()
             timerHandler.removeCallbacks(timerTick)
