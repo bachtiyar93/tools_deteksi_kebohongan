@@ -34,6 +34,9 @@ import com.tnb.tools_deteksi_kebohongan.logic.capture.CaptureController
 import com.tnb.tools_deteksi_kebohongan.logic.model.GazeDirection
 import com.tnb.tools_deteksi_kebohongan.logic.model.SignalSnapshot
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.DeceptionThresholdAnalyzer
+import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaseline
+import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaselineCollector
+import com.tnb.tools_deteksi_kebohongan.logic.analysis.PersonalBaselineStore
 import com.tnb.tools_deteksi_kebohongan.logic.analysis.SignalRiskLevel
 import com.tnb.tools_deteksi_kebohongan.logic.storage.SignalExport
 import java.io.IOException
@@ -55,6 +58,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var thresholdBadge: TextView
     private lateinit var thresholdScoreView: TextView
     private lateinit var thresholdBreakdownView: TextView
+    private lateinit var baselineStatusView: TextView
+    private lateinit var baselineButton: MaterialButton
     private lateinit var segmentLabel: TextView
     private lateinit var saveButton: MaterialButton
     private lateinit var recordButton: TextView
@@ -78,6 +83,10 @@ class MainActivity : AppCompatActivity() {
     private var compactLayout = false
     private var tinyLayout = false
     private var wideLayout = false
+    private var calibrating = false
+    private var personalBaseline: PersonalBaseline? = null
+    private lateinit var baselineStore: PersonalBaselineStore
+    private val baselineCollector = PersonalBaselineCollector()
 
     private val timerHandler = Handler(Looper.getMainLooper())
     private val timerTick = object : Runnable {
@@ -85,7 +94,11 @@ class MainActivity : AppCompatActivity() {
             if (!recording) return
             recordingSeconds += 1
             updateRecordBadge()
-            timerHandler.postDelayed(this, 1_000L)
+            if (calibrating && recordingSeconds >= BASELINE_CALIBRATION_SECONDS) {
+                finishBaselineCalibration()
+            } else {
+                timerHandler.postDelayed(this, 1_000L)
+            }
         }
     }
 
@@ -118,6 +131,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         labels = LanguageAssets.load(this)
+        baselineStore = PersonalBaselineStore(this)
+        personalBaseline = baselineStore.load()
         title = labels.text("app_title")
         compactLayout = resources.configuration.screenHeightDp < 900
         tinyLayout = resources.configuration.screenHeightDp < 650
@@ -409,6 +424,28 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(6)
         })
 
+        val baselineRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        baselineStatusView = textView(10f, Color.rgb(210, 211, 206)).apply {
+            text = labels.text(if (personalBaseline == null) "baseline_missing" else "baseline_ready")
+        }
+        baselineRow.addView(baselineStatusView, LinearLayout.LayoutParams(0, -2, 1f))
+        baselineButton = MaterialButton(this).apply {
+            text = labels.text(if (personalBaseline == null) "baseline_calibrate" else "baseline_recalibrate")
+            isAllCaps = false
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            cornerRadius = dp(8)
+            insetTop = 0
+            insetBottom = 0
+            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.rgb(61, 62, 59))
+            setOnClickListener { startBaselineCalibration() }
+        }
+        baselineRow.addView(baselineButton, LinearLayout.LayoutParams(-2, dp(38)).apply { marginStart = dp(6) })
+        content.addView(baselineRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+
         val summaryTitle = textView(11f, Color.rgb(180, 181, 176)).apply {
             text = labels.text("record_summary_title")
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -553,6 +590,46 @@ class MainActivity : AppCompatActivity() {
         return card to valueView
     }
 
+    private fun startBaselineCalibration() {
+        if (calibrating) return
+        if (automaticListening) {
+            automaticListening = false
+            captureController?.stopAutomaticListening()
+        }
+        manualMode = true
+        calibrating = true
+        baselineCollector.reset()
+        updateModeTabs(true)
+        updateRecordControl()
+        setStatus(labels.text("baseline_prompt"))
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pendingManualStart = true
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+            return
+        }
+        beginManualRecording(hasPermission(Manifest.permission.RECORD_AUDIO))
+    }
+
+    private fun finishBaselineCalibration() {
+        if (!calibrating) return
+        calibrating = false
+        captureController?.stopManualRecording()
+        val baseline = baselineCollector.build()
+        if (baseline == null) {
+            setStatus(labels.text("baseline_failed"))
+        } else {
+            personalBaseline = baseline
+            baselineStore.save(baseline)
+            if (::baselineStatusView.isInitialized) {
+                baselineStatusView.text = labels.text("baseline_ready")
+            }
+            setStatus(labels.text("baseline_complete"))
+        }
+        if (::baselineButton.isInitialized) {
+            baselineButton.text = labels.text("baseline_recalibrate")
+        }
+    }
+
     private fun onRecordClick() {
         if (!manualMode) return
         if (recording) {
@@ -640,6 +717,7 @@ class MainActivity : AppCompatActivity() {
             onSignal = { snapshot ->
                 runOnUiThread {
                     if (!manualMode || recording) {
+                        if (calibrating) baselineCollector.add(snapshot)
                         val preservedText = currentSnapshot.speechText
                         val preservedDuration = currentSnapshot.recordingDurationMillis
                         currentSnapshot = snapshot.copy(
@@ -793,7 +871,7 @@ class MainActivity : AppCompatActivity() {
                 snapshot.speechText
             }
         }
-        val assessment = DeceptionThresholdAnalyzer.assess(snapshot)
+        val assessment = DeceptionThresholdAnalyzer.assess(snapshot, personalBaseline)
         if (::thresholdBadge.isInitialized) {
             thresholdBadge.text = labels.text(when (assessment.level) {
                 SignalRiskLevel.LOW -> "threshold_low"
@@ -855,7 +933,7 @@ class MainActivity : AppCompatActivity() {
         try {
             val output = contentResolver.openOutputStream(uri)
                 ?: throw IOException("The selected document could not be opened.")
-            output.use { it.write(SignalExport.toJson(currentSnapshot).toByteArray(Charsets.UTF_8)) }
+            output.use { it.write(SignalExport.toJson(currentSnapshot, personalBaseline).toByteArray(Charsets.UTF_8)) }
             setStatus(labels.text("status_record_saved"))
         } catch (error: IOException) {
             setStatus(labels.formatted("status_save_error", error.localizedMessage ?: error.javaClass.simpleName))
@@ -926,6 +1004,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val BASELINE_CALIBRATION_SECONDS = 20
+    }
 
     private class FaceGuideView(context: android.content.Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
