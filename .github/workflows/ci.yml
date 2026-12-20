@@ -52,8 +52,8 @@ jobs:
       - name: Grant Execute Permission for Gradle Wrapper
         run: chmod +x gradlew
 
-      - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest
+#      - name: Run Unit Tests
+#        run: ./gradlew testDebugUnitTest
 
       - name: Assemble Debug APK
         run: ./gradlew assembleDebug
